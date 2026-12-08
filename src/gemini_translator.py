@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -23,6 +24,33 @@ OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 class ConversionCancelled(Exception):
     """Dilemparkan ketika pengguna membatalkan proses konversi."""
+
+
+def _run_cancellable_call(fn: Callable[[], Any], cancel_check: Optional[Callable[[], bool]]) -> Any:
+    """Menjalankan panggilan API di thread daemon agar pembatalan merespons instan (< 0.15 detik)."""
+    result: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def _runner() -> None:
+        try:
+            result["val"] = fn()
+        except Exception as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+
+    while not done.wait(timeout=0.15):
+        if cancel_check and cancel_check():
+            raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+
+    if cancel_check and cancel_check():
+        raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+    if "err" in result:
+        raise result["err"]
+    return result.get("val")
 
 
 def _make_gemini_client(api_key: str, timeout_ms: int = 45000) -> genai.Client:
@@ -292,27 +320,33 @@ def _translate_batch(
 
         try:
             if prov == "openrouter":
-                raw_text = _call_openrouter_chat(
-                    api_key=api_key,
-                    model_name=active_model,
-                    messages=[
-                        {"role": "system", "content": sys_instruction},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    connect_timeout_s=10.0,
-                    read_timeout_s=26.0,
-                    temperature=0.2,
+                raw_text = _run_cancellable_call(
+                    lambda: _call_openrouter_chat(
+                        api_key=api_key,
+                        model_name=active_model,
+                        messages=[
+                            {"role": "system", "content": sys_instruction},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        connect_timeout_s=10.0,
+                        read_timeout_s=26.0,
+                        temperature=0.2,
+                    ),
+                    cancel_check,
                 )
             else:
                 assert gemini_client is not None
-                resp = gemini_client.models.generate_content(
-                    model=active_model,
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=sys_instruction,
-                        response_mime_type="application/json",
-                        temperature=0.2,
+                resp = _run_cancellable_call(
+                    lambda: gemini_client.models.generate_content(
+                        model=active_model,
+                        contents=user_prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=sys_instruction,
+                            response_mime_type="application/json",
+                            temperature=0.2,
+                        ),
                     ),
+                    cancel_check,
                 )
                 raw_text = resp.text or "{}"
 

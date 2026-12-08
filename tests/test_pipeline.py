@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pymupdf as fitz
@@ -9,7 +10,7 @@ import pymupdf as fitz
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import AppConfig
-from src.gemini_translator import _parse_json_safe
+from src.gemini_translator import ConversionCancelled, _parse_json_safe, _run_cancellable_call
 from src.pdf_extractor import extract_document_layout
 from src.pdf_rebuilder import rebuild_translated_pdf, render_inline_latex_to_html
 
@@ -129,6 +130,28 @@ def test_preserve_figures_tables_equations_and_typography() -> None:
     print("Full protection (Figure + Table + Equation + Reference) & LaTeX pipeline PASSED!")
 
 
+def test_instant_cancel() -> None:
+    t0 = time.time()
+    cancelled = False
+
+    def slow_network_call() -> str:
+        time.sleep(8.0)
+        return "done"
+
+    def check() -> bool:
+        return (time.time() - t0) >= 0.25
+
+    try:
+        _run_cancellable_call(slow_network_call, check)
+    except ConversionCancelled:
+        cancelled = True
+    elapsed = time.time() - t0
+    assert cancelled, "Pembatalan tidak memicu ConversionCancelled!"
+    assert elapsed < 0.7, f"Pembatalan terlalu lambat: {elapsed:.2f}s"
+    print(f"Instant cancel test PASSED in {elapsed:.2f}s!")
+
+
 if __name__ == "__main__":
     test_inline_latex_rendering()
+    test_instant_cancel()
     test_preserve_figures_tables_equations_and_typography()
