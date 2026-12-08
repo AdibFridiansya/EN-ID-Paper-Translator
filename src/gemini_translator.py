@@ -1,4 +1,4 @@
-"""Mesin penerjemah konteks-sadar multi-provider: Google Gemini API & OpenRouter (dengan checkpoint & anti-hang)."""
+"""Mesin penerjemah paralel konteks-sadar multi-provider: Google Gemini API & OpenRouter."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 import tempfile
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -117,7 +118,7 @@ def _call_openrouter_chat(
     model_name: str,
     messages: List[Dict[str, str]],
     connect_timeout_s: float = 10.0,
-    read_timeout_s: float = 38.0,
+    read_timeout_s: float = 28.0,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
 ) -> str:
@@ -158,7 +159,6 @@ def _call_openrouter_chat(
     if isinstance(content, list):
         content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
     content_str = str(content or "").strip()
-    # Fallback jika model reasoning meletakkan JSON di field reasoning
     if not content_str and msg_obj.get("reasoning"):
         content_str = str(msg_obj.get("reasoning") or "").strip()
     return content_str
@@ -284,6 +284,7 @@ def _translate_batch(
     gemini_client: Optional[genai.Client] = None,
     status_cb: Optional[Callable[[str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    worker_index: int = 0,
 ) -> Dict[str, str]:
     payload_items = [
         {
@@ -309,8 +310,11 @@ def _translate_batch(
 
     prov = (provider or "gemini").strip().lower()
     chosen_model = model_name.strip() or (DEFAULT_OPENROUTER_MODEL if prov == "openrouter" else DEFAULT_MODEL)
-    # Khusus OpenRouter auto-router ('openrouter/free'), sediakan cadangan langsung jika upstream router lambat/429
     or_rotations = ["openrouter/free", "nvidia/nemotron-3.5-lightning:free", "openrouter/free", "google/gemma-4-31b-it:free"]
+
+    # Stagger kecil antar worker paralel agar tidak menembak API pada milidetik yang persis sama
+    if worker_index > 0:
+        time.sleep(min(1.0, 0.25 * (worker_index % 4)))
 
     last_err: Optional[Exception] = None
     for attempt in range(4):
@@ -321,15 +325,15 @@ def _translate_batch(
         try:
             if prov == "openrouter":
                 raw_text = _run_cancellable_call(
-                    lambda: _call_openrouter_chat(
+                    lambda m=active_model: _call_openrouter_chat(
                         api_key=api_key,
-                        model_name=active_model,
+                        model_name=m,
                         messages=[
                             {"role": "system", "content": sys_instruction},
                             {"role": "user", "content": user_prompt},
                         ],
                         connect_timeout_s=10.0,
-                        read_timeout_s=26.0,
+                        read_timeout_s=28.0,
                         temperature=0.2,
                     ),
                     cancel_check,
@@ -337,8 +341,8 @@ def _translate_batch(
             else:
                 assert gemini_client is not None
                 resp = _run_cancellable_call(
-                    lambda: gemini_client.models.generate_content(
-                        model=active_model,
+                    lambda m=active_model: gemini_client.models.generate_content(
+                        model=m,
                         contents=user_prompt,
                         config=types.GenerateContentConfig(
                             system_instruction=sys_instruction,
@@ -367,7 +371,6 @@ def _translate_batch(
         except Exception as exc:
             last_err = exc
             err_s = str(exc)
-            # Jika 429 rate-limit, tunggu sedikit lebih lama; selain itu retry cepat
             wait_sec = 6 if "429" in err_s else (2 * (attempt + 1))
             if status_cb and attempt < 3:
                 reason = "limit 429" if "429" in err_s else ("timeout" if "timed out" in err_s.lower() else "gangguan server")
@@ -387,19 +390,24 @@ def translate_document(
     config: AppConfig,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    max_workers: Optional[int] = None,
+    batch_fn: Optional[Callable[..., Dict[str, str]]] = None,
 ) -> None:
-    """Menerjemahkan seluruh blok teks prosa & caption per halaman dengan checkpoint otomatis."""
+    """Menerjemahkan seluruh halaman & batch secara PARALEL (ThreadPoolExecutor) dengan checkpoint aman."""
     prov = (config.provider or "gemini").strip().lower()
     active_key = api_key.strip()
     active_model = config.openrouter_model if prov == "openrouter" else config.model_name
-    gemini_client = _make_gemini_client(active_key, timeout_ms=45000) if prov != "openrouter" else None
+    gemini_client = _make_gemini_client(active_key, timeout_ms=45000) if (prov != "openrouter" and batch_fn is None) else None
     sys_instruction = _build_system_instruction(config)
 
     ckpt_path = _checkpoint_path_for(analysis.source_path, prov)
     ckpt_cache = _load_checkpoint(ckpt_path)
+    ckpt_lock = threading.Lock()
 
-    total_pages = len(analysis.pages)
+    # Siapkan seluruh tugas batch lintas halaman terlebih dahulu (karena prev_tail dari teks sumber asli sudah tersedia)
+    jobs: List[Tuple[int, int, List[TextBlockItem], str]] = []
     prev_tail = ""
+    chunk_size = 28 if prov == "openrouter" else 18
 
     for p_idx, page_data in enumerate(analysis.pages, start=1):
         if cancel_check and cancel_check():
@@ -418,42 +426,79 @@ def translate_document(
                 continue
             translatable.append(blk)
 
-        if not translatable:
-            if progress_cb:
-                progress_cb(p_idx, total_pages, f"Halaman {p_idx}/{total_pages} dimuat dari checkpoint...")
-        else:
-            chunk_size = 28 if prov == "openrouter" else 18
-            total_chunks = max(1, (len(translatable) + chunk_size - 1) // chunk_size)
-            for c_idx, i in enumerate(range(0, len(translatable), chunk_size), start=1):
-                chunk = translatable[i : i + chunk_size]
-                if progress_cb:
-                    progress_cb(
-                        p_idx - 1,
-                        total_pages,
-                        f"Menerjemahkan hal {p_idx}/{total_pages} (bagian {c_idx}/{total_chunks}) via {active_model}...",
-                    )
-                result_map = _translate_batch(
-                    provider=prov,
-                    api_key=active_key,
-                    model_name=active_model,
-                    sys_instruction=sys_instruction,
-                    blocks=chunk,
-                    prev_tail_context=prev_tail,
-                    gemini_client=gemini_client,
-                    status_cb=lambda msg: progress_cb(p_idx - 1, total_pages, msg) if progress_cb else None,
-                    cancel_check=cancel_check,
-                )
-                for blk in chunk:
-                    tr = result_map.get(blk.block_id, blk.original_text)
-                    blk.translated_text = tr
-                    ckpt_cache[blk.block_id] = tr
-                _save_checkpoint(ckpt_path, ckpt_cache)
+        for c_idx, i in enumerate(range(0, len(translatable), chunk_size), start=1):
+            jobs.append((p_idx, c_idx, translatable[i : i + chunk_size], prev_tail))
 
         body_blocks = [b for b in page_data.blocks if b.role == "body" and not b.skip_translation]
         if body_blocks:
             prev_tail = body_blocks[-1].original_text
 
-    # Hapus checkpoint setelah seluruh dokumen selesai sukses
+    total_jobs = len(jobs)
+    if total_jobs == 0:
+        if progress_cb:
+            progress_cb(1, 1, "Semua halaman sudah termuat dari checkpoint.")
+        return
+
+    workers = max_workers if max_workers is not None else (3 if prov == "openrouter" else 4)
+    workers = max(1, min(workers, total_jobs))
+    call_fn = batch_fn or _translate_batch
+
+    if progress_cb:
+        progress_cb(0, total_jobs, f"Menjalankan {total_jobs} batch secara paralel ({workers} worker) via {active_model}...")
+
+    completed = 0
+
+    def _run_job(job_idx: int, job: Tuple[int, int, List[TextBlockItem], str]) -> Tuple[int, int, List[TextBlockItem], Dict[str, str]]:
+        p_idx, c_idx, chunk, p_tail = job
+        res_map = call_fn(
+            provider=prov,
+            api_key=active_key,
+            model_name=active_model,
+            sys_instruction=sys_instruction,
+            blocks=chunk,
+            prev_tail_context=p_tail,
+            gemini_client=gemini_client,
+            status_cb=lambda msg: progress_cb(completed, total_jobs, msg) if progress_cb else None,
+            cancel_check=cancel_check,
+            worker_index=job_idx,
+        )
+        return p_idx, c_idx, chunk, res_map
+
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        future_to_job: Dict[Future, Tuple[int, int]] = {
+            executor.submit(_run_job, idx, job): (job[0], job[1])
+            for idx, job in enumerate(jobs)
+        }
+        pending = set(future_to_job.keys())
+
+        while pending:
+            if cancel_check and cancel_check():
+                for f in pending:
+                    f.cancel()
+                raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+
+            done, pending = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+            for fut in done:
+                p_idx, c_idx, chunk, result_map = fut.result()
+                with ckpt_lock:
+                    for blk in chunk:
+                        tr = result_map.get(blk.block_id, blk.original_text)
+                        blk.translated_text = tr
+                        ckpt_cache[blk.block_id] = tr
+                    _save_checkpoint(ckpt_path, ckpt_cache)
+                    completed += 1
+                    cur_done = completed
+
+                if progress_cb:
+                    progress_cb(
+                        cur_done,
+                        total_jobs,
+                        f"Selesai {cur_done}/{total_jobs} bagian paralel (hal {p_idx})...",
+                    )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
     try:
         if ckpt_path.exists():
             ckpt_path.unlink()
@@ -461,4 +506,4 @@ def translate_document(
         pass
 
     if progress_cb:
-        progress_cb(total_pages, total_pages, "Penerjemahan teks selesai.")
+        progress_cb(total_jobs, total_jobs, "Penerjemahan paralel selesai.")

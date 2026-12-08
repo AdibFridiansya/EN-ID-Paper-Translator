@@ -10,7 +10,8 @@ import pymupdf as fitz
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import AppConfig
-from src.gemini_translator import ConversionCancelled, _parse_json_safe, _run_cancellable_call
+from src.gemini_translator import ConversionCancelled, _parse_json_safe, _run_cancellable_call, translate_document
+from src.models import DocumentAnalysis, PageLayoutData, TextBlockItem
 from src.pdf_extractor import extract_document_layout
 from src.pdf_rebuilder import rebuild_translated_pdf, render_inline_latex_to_html
 
@@ -151,7 +152,32 @@ def test_instant_cancel() -> None:
     print(f"Instant cancel test PASSED in {elapsed:.2f}s!")
 
 
+def test_parallel_translation_speed() -> None:
+    """Memastikan translate_document benar-benar mengeksekusi batch lintas halaman secara paralel."""
+    pages = []
+    for p in range(1, 5):
+        blk = TextBlockItem(block_id=f"p{p}_b0", page_num=p, bbox=(10, 10, 200, 50), original_text=f"Paragraph {p}")
+        pages.append(PageLayoutData(page_num=p, width=595, height=842, blocks=[blk]))
+    analysis = DocumentAnalysis(source_path="dummy_parallel_test.pdf", total_pages=4, pages=pages)
+    analysis.rebuild_lookups()
+    cfg = AppConfig(provider="gemini")
+
+    def fake_batch(**kwargs):
+        time.sleep(0.6)
+        return {b.block_id: f"Terjemahan {b.block_id}" for b in kwargs["blocks"]}
+
+    t0 = time.time()
+    translate_document("fake_key", analysis, cfg, max_workers=4, batch_fn=fake_batch)
+    elapsed = time.time() - t0
+    # Jika sekuensial = 4 * 0.6s = 2.4s; jika paralel 4 worker < 1.2s
+    assert elapsed < 1.3, f"Terjemahan berjalan terlalu lambat/sekuensial: {elapsed:.2f}s"
+    for p in range(1, 5):
+        assert analysis.block_lookup[f"p{p}_b0"].translated_text == f"Terjemahan p{p}_b0"
+    print(f"Parallel 4-page translation test PASSED in {elapsed:.2f}s (vs 2.40s sequential)!")
+
+
 if __name__ == "__main__":
     test_inline_latex_rendering()
     test_instant_cancel()
+    test_parallel_translation_speed()
     test_preserve_figures_tables_equations_and_typography()
