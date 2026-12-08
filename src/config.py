@@ -125,8 +125,7 @@ class AppConfig:
     )
     remove_ieee_watermark: bool = True
     keep_references_original: bool = True
-    auto_classify_figures: bool = True
-    min_font_scale: float = 0.78
+    min_font_scale: float = 0.84
     last_output_dir: str = str(get_app_dir() / "output")
 
     def save(self, path: Union[str, Path] = CONFIG_FILE) -> None:

@@ -1,8 +1,9 @@
-"""Ekstraktor layout PDF multi-kolom, gaya tipografi, latar belakang kotak, dan area gambar."""
+"""Ekstraktor layout PDF presisi: melindungi Gambar, Tabel, dan Persamaan asli serta mengukur tipografi persis."""
 
 from __future__ import annotations
 
 import re
+from statistics import median
 from typing import Dict, List, Optional, Tuple
 
 import pymupdf as fitz  # PyMuPDF
@@ -11,27 +12,37 @@ from .models import (
     BBox,
     BlockRole,
     DocumentAnalysis,
-    FigureRegion,
     PageLayoutData,
+    ProtectedRegion,
     RGBTuple,
     SpanStyle,
     TextBlockItem,
 )
 
-CAPTION_RE = re.compile(r"^\s*(FIGURE|FIG\.|GAMBAR)\s*\d+[\.\:\-]?", re.IGNORECASE)
+FIG_CAPTION_RE = re.compile(r"^\s*(FIGURE|FIG\.|GAMBAR)\s*\d+[\.\:\-]?", re.IGNORECASE)
+TABLE_CAPTION_RE = re.compile(r"^\s*(TABLE|TABEL)\s*([IVXLCDM]+|\d+)[\.\:\-]?", re.IGNORECASE)
 WATERMARK_RE = re.compile(
     r"(Authorized licensed use limited to|Downloaded on .* from IEEE Xplore|Restrictions apply\.)",
     re.IGNORECASE,
 )
 REF_HEADING_RE = re.compile(r"^\s*(REFERENCES|REFERENSI)\s*$", re.IGNORECASE)
 BIO_HEADING_RE = re.compile(r"^\s*(BIOGRAPHIES|BIOGRAFI|APPENDIX|LAMPIRAN)\s*$", re.IGNORECASE)
+EQ_NUM_RE = re.compile(r"^\s*\(\s*\d+[a-zA-Z]?\s*\)\s*$")
+EQ_NUM_END_RE = re.compile(r"\(\s*\d+[a-zA-Z]?\s*\)\s*$")
+
+MATH_FONT_HINTS = (
+    "cmmi", "cmsy", "cmex", "cmr", "cambriamath", "stix", "mtex", "mtsyn",
+    "symbol", "euclid", "math", "msam", "msbm", "eufm", "rsfs", "txsy", "pxsy",
+)
+MATH_SYMBOLS = set("=≠≈≤≥<>±×÷∑∫∬∮∏√∞∂∇∈∉⊂⊆∪∩∀∃⇒⇔→←↔∝∼≃≅≡·⊗⊕⊥∥∠°′″αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ")
+PROSE_STOPWORDS = {
+    "the", "and", "of", "in", "to", "for", "with", "that", "this", "is", "are",
+    "be", "as", "by", "from", "on", "at", "an", "or", "we", "our", "can", "where",
+}
 
 
 def _int_to_rgb(color_int: int) -> RGBTuple:
-    r = (color_int >> 16) & 0xFF
-    g = (color_int >> 8) & 0xFF
-    b = color_int & 0xFF
-    return (r, g, b)
+    return ((color_int >> 16) & 0xFF, (color_int >> 8) & 0xFF, color_int & 0xFF)
 
 
 def _float_rgb_to_int(rgb: Tuple[float, ...]) -> RGBTuple:
@@ -59,12 +70,10 @@ def _overlap_ratio(inner: BBox, outer: BBox) -> float:
     if ix1 <= ix0 or iy1 <= iy0:
         return 0.0
     area = _rect_area(inner)
-    if area <= 0:
-        return 0.0
-    return ((ix1 - ix0) * (iy1 - iy0)) / area
+    return ((ix1 - ix0) * (iy1 - iy0)) / area if area > 0 else 0.0
 
 
-def _merge_rects(rects: List[BBox], padding: float = 4.0) -> BBox:
+def _merge_rects(rects: List[BBox], padding: float = 2.0) -> BBox:
     return (
         min(r[0] for r in rects) - padding,
         min(r[1] for r in rects) - padding,
@@ -75,17 +84,21 @@ def _merge_rects(rects: List[BBox], padding: float = 4.0) -> BBox:
 
 def _is_serif_font(font_name: str) -> bool:
     low = font_name.lower()
-    sans_hints = ("sans", "arial", "calibri", "helvetica", "condensed", "cn", "boldcn", "roboto", "inter", "myriad", "frutiger")
-    if any(h in low for h in sans_hints):
-        return False
-    return True
+    sans_hints = (
+        "sans", "arial", "calibri", "helvetica", "condensed", "cn", "boldcn",
+        "roboto", "inter", "myriad", "frutiger", "futura", "avant", "gill", "segoe", "verdana",
+    )
+    return not any(h in low for h in sans_hints)
+
+
+def _is_condensed_font(font_name: str) -> bool:
+    low = font_name.lower()
+    return any(h in low for h in ("cond", "narrow", "boldcn", "cn-", "-cn", "cnmt"))
 
 
 def _clean_hyphens(text: str) -> str:
     """Menggabungkan pemenggalan kata di akhir baris PDF (hyphenation)."""
-    # Hapus soft-hyphen / replacement char bila ada
     text = text.replace("\u00ad", "").replace("\ufffd", "")
-    # Gabung "commu-\nnication" -> "communication", tapi pertahankan istilah seperti "Direct-to-\nSmartphone"
     lines = [ln.rstrip() for ln in text.splitlines()]
     if not lines:
         return ""
@@ -104,8 +117,115 @@ def _clean_hyphens(text: str) -> str:
     return " ".join(part.strip() for part in out if part.strip())
 
 
+def _is_equation_block(clean_text: str, spans_flat: List[dict], bbox: BBox) -> bool:
+    """Mendeteksi apakah suatu blok merupakan persamaan matematika (display equation) yang harus tetap asli."""
+    t = clean_text.strip()
+    if not t:
+        return False
+
+    # Nomor persamaan berdiri sendiri: (1), (2a), dst.
+    if EQ_NUM_RE.match(t):
+        return True
+
+    # Hitung rasio karakter dari font matematika
+    total_chars = 0
+    math_font_chars = 0
+    for sp in spans_flat:
+        stxt = sp.get("text", "").strip()
+        if not stxt:
+            continue
+        total_chars += len(stxt)
+        fname = sp.get("font", "").lower()
+        if any(mh in fname for mh in MATH_FONT_HINTS):
+            math_font_chars += len(stxt)
+
+    if total_chars > 0 and (math_font_chars / total_chars) >= 0.45:
+        # Pastikan bukan paragraf biasa yang kebetulan memakai CMR (Computer Modern Roman LaTeX)
+        words = re.findall(r"[A-Za-z]{2,}", t.lower())
+        stop_hits = sum(1 for w in words if w in PROSE_STOPWORDS)
+        if stop_hits < 3:
+            return True
+
+    # Hitung simbol matematika & kata prosa
+    non_space = [c for c in t if not c.isspace()]
+    if not non_space:
+        return False
+    sym_count = sum(1 for c in non_space if c in MATH_SYMBOLS or c in "+-*/^_{}[]|()")
+    words = re.findall(r"[A-Za-z]{3,}", t.lower())
+    stop_hits = sum(1 for w in words if w in PROSE_STOPWORDS)
+
+    # Baris persamaan bernomor di akhir, mis: "y = Hx + n (1)"
+    if EQ_NUM_END_RE.search(t) and ("=" in t or sym_count >= 3) and stop_hits <= 2:
+        return True
+
+    # Blok formula pendek/menengah dengan banyak simbol matematika dan sangat sedikit kata prosa
+    if len(non_space) <= 180 and sym_count >= 3 and (sym_count / len(non_space)) >= 0.22 and stop_hits <= 1:
+        return True
+
+    # Formula dengan '=' tanpa struktur kalimat biasa
+    if "=" in t and len(words) <= 5 and stop_hits == 0 and not FIG_CAPTION_RE.match(t) and not TABLE_CAPTION_RE.match(t):
+        return True
+
+    return False
+
+
+def _detect_alignment(lines: List[dict], block_bbox: BBox, page_width: float) -> str:
+    """Mendeteksi rata teks (left, center, right, justify) dari geometri baris asli."""
+    bx0, _, bx1, _ = block_bbox
+    bw = bx1 - bx0
+    if bw <= 10 or len(lines) == 0:
+        return "left"
+
+    if len(lines) == 1:
+        # Cek apakah centered terhadap halaman (mis. judul halaman penuh)
+        cx = (bx0 + bx1) / 2.0
+        if abs(cx - page_width / 2.0) < 18.0 and bw < page_width * 0.72:
+            return "center"
+        return "left"
+
+    # Bandingkan margin kanan dan margin kiri pada baris selain baris terakhir
+    inner_lines = lines[:-1]
+    left_offsets = [float(ln["bbox"][0]) - bx0 for ln in inner_lines]
+    right_gaps = [bx1 - float(ln["bbox"][2]) for ln in inner_lines]
+
+    # Cek center: setiap baris punya selisih (left_offset - right_gap) mendekati 0
+    if all(abs(lo - rg) < 6.0 for lo, rg in zip(left_offsets, right_gaps)) and any(lo > 5.0 for lo in left_offsets):
+        return "center"
+
+    # Cek justify: sebagian besar baris non-akhir menyentuh tepi kanan (gap < 8pt)
+    if bw >= 90.0:
+        flush_right_count = sum(1 for rg in right_gaps if rg < 8.5)
+        if flush_right_count >= max(1, int(len(inner_lines) * 0.65)):
+            return "justify"
+
+    return "left"
+
+
+def _compute_line_metrics(lines: List[dict], block_bbox: BBox, font_size: float) -> Tuple[float, float]:
+    """Menghitung first_line_indent (pt) dan line_height_ratio asli dari baris-baris blok."""
+    first_indent = 0.0
+    if len(lines) >= 2:
+        l0_x0 = float(lines[0]["bbox"][0])
+        rest_x0 = min(float(ln["bbox"][0]) for ln in lines[1:])
+        diff = l0_x0 - rest_x0
+        if 4.0 <= diff <= 30.0:
+            first_indent = round(diff, 2)
+
+    lh_ratio = 1.15
+    if len(lines) >= 2 and font_size > 2.0:
+        pitches = []
+        for i in range(len(lines) - 1):
+            dy = float(lines[i + 1]["bbox"][1]) - float(lines[i]["bbox"][1])
+            if font_size * 0.85 <= dy <= font_size * 2.0:
+                pitches.append(dy / font_size)
+        if pitches:
+            lh_ratio = round(max(1.04, min(1.50, float(median(pitches)))), 3)
+
+    return first_indent, lh_ratio
+
+
 def _extract_filled_boxes(page: fitz.Page) -> List[Tuple[BBox, RGBTuple]]:
-    """Mendeteksi kotak latar berwarna (banner, callout quote, dsb.)."""
+    """Mendeteksi kotak latar berwarna (banner, callout quote, header tabel)."""
     boxes: List[Tuple[BBox, RGBTuple]] = []
     try:
         drawings = page.get_drawings()
@@ -118,83 +238,85 @@ def _extract_filled_boxes(page: fitz.Page) -> List[Tuple[BBox, RGBTuple]]:
         rect = d.get("rect")
         if not fill or not rect:
             continue
-        r = (rect.x0, rect.y0, rect.x1, rect.y1)
+        r = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
         area = _rect_area(r)
-        if area < 400 or area > page_area * 0.85:
+        if area < 350 or area > page_area * 0.85:
             continue
         rgb = _float_rgb_to_int(fill)
-        # Abaikan putih polos
         if rgb[0] > 245 and rgb[1] > 245 and rgb[2] > 245:
             continue
         boxes.append((r, rgb))
     return boxes
 
 
-def _detect_visual_clusters(page: fitz.Page) -> List[Tuple[BBox, bool]]:
-    """Mengembalikan daftar (bbox, is_raster) area gambar dan cluster grafik vektor."""
-    candidates: List[Tuple[BBox, bool]] = []
+def _detect_table_bboxes(page: fitz.Page) -> List[BBox]:
+    """Mendeteksi area tabel (termasuk tabel bergaris maupun tabel akademik 3-garis IEEE)."""
+    table_rects: List[BBox] = []
+    try:
+        finder = page.find_tables()
+        if finder and getattr(finder, "tables", None):
+            for tbl in finder.tables:
+                b = tbl.bbox
+                if b and (b[2] - b[0]) > 40 and (b[3] - b[1]) > 25:
+                    table_rects.append((float(b[0]) - 3, float(b[1]) - 3, float(b[2]) + 3, float(b[3]) + 3))
+    except Exception:
+        pass
+    return table_rects
 
-    # 1. Raster images
+
+def _detect_visual_clusters(page: fitz.Page) -> List[BBox]:
+    """Mengembalikan daftar bounding box gambar raster & cluster grafik vektor (untuk dilindungi 100%)."""
+    candidates: List[BBox] = []
+
     try:
         for img in page.get_image_info(xrefs=True):
             bbox = img.get("bbox")
             if not bbox:
                 continue
             r = tuple(float(v) for v in bbox)
-            w = r[2] - r[0]
-            h = r[3] - r[1]
-            # Abaikan ikon super kecil (seperti ikon ORCID 8x8 pt)
-            if w < 30 or h < 30:
+            if (r[2] - r[0]) < 28 or (r[3] - r[1]) < 28:
                 continue
-            candidates.append((r, True))
+            candidates.append(r)  # type: ignore
     except Exception:
         pass
 
-    # 2. Vector drawing clusters (diagram, plot, bingkai grafik)
     try:
         clusters = page.cluster_drawings(x_tolerance=12, y_tolerance=12)
         for c in clusters:
-            r = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
-            w = r[2] - r[0]
-            h = r[3] - r[1]
-            # Abaikan garis horizontal/vertikal tipis atau kotak banner sempit
-            if w < 60 or h < 55:
+            r: BBox = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
+            w, h = r[2] - r[0], r[3] - r[1]
+            if w < 55 or h < 50:
                 continue
-            # Abaikan jika itu kotak banner penuh lebar pendek di paling atas/bawah
             if h < 45 and r[1] < 80:
                 continue
-            candidates.append((r, False))
+            candidates.append(r)
     except Exception:
         pass
 
-    # Gabungkan kandidat yang saling tumpang tindih atau sangat berdekatan secara vertikal/horizontal
-    merged: List[Tuple[BBox, bool]] = []
-    for rect, is_rast in candidates:
+    merged: List[BBox] = []
+    for rect in candidates:
         placed = False
-        for idx, (m_rect, m_rast) in enumerate(merged):
-            # Cek overlap atau jarak < 8pt
+        for idx, m_rect in enumerate(merged):
             exp = (m_rect[0] - 8, m_rect[1] - 8, m_rect[2] + 8, m_rect[3] + 8)
             if _overlap_ratio(rect, exp) > 0.05 or _overlap_ratio(exp, rect) > 0.05:
-                merged[idx] = (_merge_rects([m_rect, rect], padding=0.0), m_rast or is_rast)
+                merged[idx] = _merge_rects([m_rect, rect], padding=0.0)
                 placed = True
                 break
         if not placed:
-            merged.append((rect, is_rast))
+            merged.append(rect)
     return merged
 
 
 def _detect_columns(blocks: List[TextBlockItem], page_width: float) -> int:
-    """Memperkirakan jumlah kolom utama (1, 2, atau 3) berdasarkan distribusi x0 blok isi."""
     narrow_centers: List[float] = []
     for b in blocks:
-        if b.role in ("banner", "title", "authors", "footer", "watermark", "caption"):
+        if b.role in ("banner", "title", "authors", "footer", "watermark", "caption", "figure_protected", "table_protected"):
             continue
         w = b.bbox[2] - b.bbox[0]
         if w < page_width * 0.42:
             narrow_centers.append((b.bbox[0] + b.bbox[2]) / 2.0)
 
     if len(narrow_centers) < 3:
-        # Cek 2 kolom
         mid_narrow = [
             (b.bbox[0] + b.bbox[2]) / 2.0
             for b in blocks
@@ -207,7 +329,6 @@ def _detect_columns(blocks: List[TextBlockItem], page_width: float) -> int:
                 return 2
         return 1
 
-    # Cek 3 kolom vs 2 kolom
     c1 = sum(1 for x in narrow_centers if x < page_width * 0.36)
     c2 = sum(1 for x in narrow_centers if page_width * 0.36 <= x <= page_width * 0.64)
     c3 = sum(1 for x in narrow_centers if x > page_width * 0.64)
@@ -226,28 +347,17 @@ def _assign_reading_order(blocks: List[TextBlockItem], page_width: float, page_h
         w = x1 - x0
         cx = (x0 + x1) / 2.0
 
-        # Watermark & footer paling akhir
         if b.role == "watermark":
             return (9, 0, y0, x0)
         if b.role == "footer":
             return (8, 0, y0, x0)
-
-        # Blok lebar penuh di atas (banner, judul, penulis)
         if y0 < page_height * 0.25 and w > page_width * 0.45:
             return (0, 0, y0, x0)
-
-        # Gambar / caption tetap dekat posisinya, atau ikuti kolom jika sempit
         if w > page_width * 0.55:
-            # Blok lebar (multi-kolom) di tengah halaman: urut berdasarkan y
             return (1 if y0 < page_height * 0.5 else 3, 0, y0, x0)
 
         if num_cols == 3:
-            if cx < page_width * 0.36:
-                col = 0
-            elif cx <= page_width * 0.64:
-                col = 1
-            else:
-                col = 2
+            col = 0 if cx < page_width * 0.36 else (1 if cx <= page_width * 0.64 else 2)
         elif num_cols == 2:
             col = 0 if cx < page_width * 0.5 else 1
         else:
@@ -256,25 +366,32 @@ def _assign_reading_order(blocks: List[TextBlockItem], page_width: float, page_h
         b.column_index = col
         return (2, col, y0, x0)
 
-    ordered = sorted(blocks, key=sort_key)
-    return ordered, num_cols
+    return sorted(blocks, key=sort_key), num_cols
 
 
 def extract_document_layout(pdf_path: str, keep_references_original: bool = True) -> DocumentAnalysis:
-    """Mengekstrak seluruh halaman, blok teks, gaya, dan region gambar dari PDF."""
+    """Mengekstrak layout, metrik tipografi, serta area Gambar/Tabel/Persamaan yang dilindungi."""
     pages_data: List[PageLayoutData] = []
     in_references = False
 
     with fitz.open(pdf_path) as doc:
         if len(doc) == 0:
             raise ValueError("File PDF tidak memiliki halaman.")
+
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             p_num = page_idx + 1
             pw, ph = float(page.rect.width), float(page.rect.height)
 
             filled_boxes = _extract_filled_boxes(page)
+            table_rects = _detect_table_bboxes(page)
             visual_clusters = _detect_visual_clusters(page)
+
+            protected_regions: List[ProtectedRegion] = []
+            for t_idx, tr in enumerate(table_rects, start=1):
+                protected_regions.append(
+                    ProtectedRegion(region_id=f"p{p_num}_tbl{t_idx}", page_num=p_num, kind="table", bbox=tr)
+                )
 
             text_dict = page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)
             raw_blocks: List[TextBlockItem] = []
@@ -305,9 +422,9 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                 if not clean_text:
                     continue
 
-                bbox = tuple(float(v) for v in blk["bbox"])  # type: ignore
+                bbox: BBox = tuple(float(v) for v in blk["bbox"])  # type: ignore
 
-                # Hitung gaya dominan berdasarkan jumlah karakter
+                # Gaya dominan berdasarkan jumlah karakter
                 style_counts: Dict[Tuple[str, float, bool, bool, RGBTuple], int] = {}
                 for sp in spans_flat:
                     t = sp.get("text", "").strip()
@@ -322,10 +439,12 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                     key = (fname, fsize, is_bold, is_italic, col)
                     style_counts[key] = style_counts.get(key, 0) + len(t)
 
-                if style_counts:
-                    dom_key = max(style_counts.items(), key=lambda x: x[1])[0]
-                else:
-                    dom_key = ("Times New Roman", 9.5, False, False, (0, 0, 0))
+                dom_key = max(style_counts.items(), key=lambda x: x[1])[0] if style_counts else ("Times New Roman", 9.5, False, False, (0, 0, 0))
+                alpha_chars = [c for c in clean_text if c.isalpha()]
+                is_all_caps = bool(alpha_chars) and all(c.isupper() for c in alpha_chars)
+                is_small_caps = ("sc" in dom_key[0].lower() or "smallcap" in dom_key[0].lower()) or (
+                    is_all_caps and len(clean_text) < 85 and dom_key[4] != (0, 0, 0)
+                )
 
                 primary_style = SpanStyle(
                     font_name=dom_key[0],
@@ -333,6 +452,9 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                     is_bold=dom_key[2],
                     is_italic=dom_key[3],
                     is_serif=_is_serif_font(dom_key[0]),
+                    is_condensed=_is_condensed_font(dom_key[0]),
+                    is_small_caps=is_small_caps,
+                    is_all_caps=is_all_caps,
                     color_rgb=dom_key[4],
                 )
 
@@ -346,7 +468,6 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                     first_bold = bool(first_flags & 16) or ("bold" in first_sp.get("font", "").lower())
                     first_italic = bool(first_flags & 2) or ("italic" in first_sp.get("font", "").lower())
                     if (first_col != primary_style.color_rgb) or (first_bold != primary_style.is_bold) or (first_italic != primary_style.is_italic):
-                        # Kumpulkan semua span awal yang punya gaya yang sama hingga tanda ':'
                         prefix_parts = []
                         for sp in spans_flat:
                             sp_col = _int_to_rgb(int(sp.get("color", 0)))
@@ -366,10 +487,11 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                                 is_bold=first_bold,
                                 is_italic=first_italic,
                                 is_serif=_is_serif_font(first_sp.get("font", "")),
+                                is_condensed=_is_condensed_font(first_sp.get("font", "")),
                                 color_rgb=first_col,
                             )
 
-                # Cek apakah blok berada di dalam kotak latar berwarna
+                # Cek kotak latar berwarna
                 bg_rgb: Optional[RGBTuple] = None
                 enclosing_box: Optional[BBox] = None
                 for box_rect, box_rgb in filled_boxes:
@@ -378,17 +500,27 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                         enclosing_box = box_rect
                         break
 
-                # Tentukan role awal blok
+                first_indent, lh_ratio = _compute_line_metrics(lines, bbox, primary_style.font_size)
+                alignment = _detect_alignment(lines, bbox, pw)
+
                 role: BlockRole = "body"
-                alignment = "justify"
                 skip_translation = False
 
                 if WATERMARK_RE.search(clean_text):
                     role = "watermark"
                     skip_translation = True
-                elif CAPTION_RE.match(clean_text):
+                elif FIG_CAPTION_RE.match(clean_text) or TABLE_CAPTION_RE.match(clean_text):
                     role = "caption"
-                    alignment = "left"
+                    alignment = _detect_alignment(lines, bbox, pw)
+                elif any(_overlap_ratio(bbox, tr) >= 0.45 for tr in table_rects):
+                    role = "table_protected"
+                    skip_translation = True
+                elif _is_equation_block(clean_text, spans_flat, bbox):
+                    role = "equation_protected"
+                    skip_translation = True
+                    protected_regions.append(
+                        ProtectedRegion(region_id=f"p{p_num}_eq{b_idx}", page_num=p_num, kind="equation", bbox=bbox)
+                    )
                 elif bg_rgb is not None:
                     if bbox[1] < ph * 0.15:
                         role = "banner"
@@ -399,22 +531,21 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                 elif (bbox[1] > ph * 0.91 or bbox[3] < ph * 0.06) and primary_style.font_size <= 9.0:
                     role = "footer"
                     alignment = "left"
-                    # Nomor halaman murni tidak perlu diterjemahkan
                     if re.fullmatch(r"[\d\s]+", clean_text):
                         skip_translation = True
                 elif primary_style.font_size >= 15.0 and p_num == 1 and bbox[1] < ph * 0.25:
                     role = "title"
-                    alignment = "left"
+                    alignment = _detect_alignment(lines, bbox, pw)
                 elif primary_style.font_size >= 10.5 and len(clean_text) < 110 and primary_style.color_rgb != (0, 0, 0):
                     role = "heading"
-                    alignment = "left"
+                    alignment = _detect_alignment(lines, bbox, pw)
                 elif len(clean_text) < 80 and (
-                    clean_text.isupper() or primary_style.is_bold or primary_style.color_rgb != (0, 0, 0)
+                    is_all_caps or primary_style.is_bold or primary_style.color_rgb != (0, 0, 0)
                 ) and primary_style.font_size >= 9.0:
                     role = "heading"
-                    alignment = "left"
+                    alignment = _detect_alignment(lines, bbox, pw)
 
-                if role not in ("watermark", "caption", "banner", "callout"):
+                if role not in ("watermark", "caption", "banner", "callout", "table_protected", "equation_protected"):
                     if p_num == 1 and bbox[0] < pw * 0.30 and bbox[1] > ph * 0.72 and primary_style.font_size <= 8.5:
                         role = "metadata"
                         alignment = "left"
@@ -422,7 +553,7 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                         role = "metadata"
                         alignment = "left"
 
-                # Jika blok berada di dalam kotak berwarna (banner / callout), gabungkan jika berbagi enclosing_box yang sama
+                # Gabungkan beberapa baris di dalam kotak banner/callout yang sama
                 if role in ("banner", "callout") and enclosing_box is not None:
                     padded_box: BBox = (
                         enclosing_box[0] + 5.0,
@@ -432,20 +563,27 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                     )
                     merged_into_prev = False
                     for prev in raw_blocks:
-                        if prev.role == role and prev.bg_rgb == bg_rgb and _overlap_ratio(bbox, enclosing_box) >= 0.65 and _overlap_ratio(prev.bbox, enclosing_box) >= 0.65:
+                        if (
+                            prev.role == role
+                            and prev.bg_rgb == bg_rgb
+                            and _overlap_ratio(bbox, enclosing_box) >= 0.65
+                            and _overlap_ratio(prev.bbox, enclosing_box) >= 0.65
+                        ):
                             prev.original_text = f"{prev.original_text} {clean_text}".strip()
+                            prev.target_chars = len(prev.original_text)
+                            prev.line_count += len(lines)
                             prev.bbox = padded_box
                             merged_into_prev = True
                             break
                     if merged_into_prev:
                         continue
-                    bbox = padded_box  # type: ignore
+                    bbox = padded_box
 
                 raw_blocks.append(
                     TextBlockItem(
                         block_id=f"p{p_num}_b{b_idx}",
                         page_num=p_num,
-                        bbox=bbox,  # type: ignore
+                        bbox=bbox,
                         original_text=clean_text,
                         role=role,
                         primary_style=primary_style,
@@ -453,79 +591,71 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                         run_in_style=run_in_style,
                         bg_rgb=bg_rgb,
                         alignment=alignment,
+                        first_line_indent=first_indent,
+                        line_height_ratio=lh_ratio,
+                        line_count=len(lines),
+                        target_chars=len(clean_text),
                         skip_translation=skip_translation,
                     )
                 )
 
-            # Hubungkan caption dengan area gambar/diagram
-            figures: List[FigureRegion] = []
+            # Lindungi 100% semua area gambar/diagram (visual_clusters + yang berpasangan dengan caption FIGURE)
             used_clusters = set()
-            caption_blocks = [b for b in raw_blocks if b.role == "caption"]
+            fig_captions = [b for b in raw_blocks if b.role == "caption" and FIG_CAPTION_RE.match(b.original_text)]
 
-            for f_idx, cap in enumerate(caption_blocks):
-                cx0, cy0, cx1, cy1 = cap.bbox
-                best_cluster_idx: Optional[int] = None
+            for f_idx, cap in enumerate(fig_captions, start=1):
+                cx0, cy0, cx1, _ = cap.bbox
+                best_idx: Optional[int] = None
                 best_score = 1e9
-
-                for c_idx, (cl_rect, is_rast) in enumerate(visual_clusters):
+                for c_idx, cl_rect in enumerate(visual_clusters):
                     if c_idx in used_clusters:
                         continue
-                    # Biasanya gambar berada di atas caption (cl_rect[3] <= cy0 + 25)
                     v_dist = cy0 - cl_rect[3]
-                    if -20 <= v_dist <= 120:
-                        # Cek overlap horizontal dengan lebar caption atau area kolom
+                    if -20 <= v_dist <= 130:
                         h_overlap = min(cx1, cl_rect[2]) - max(cx0, cl_rect[0])
                         if h_overlap > 20 or (cl_rect[2] - cl_rect[0]) > pw * 0.45:
-                            score = abs(v_dist)
-                            if score < best_score:
-                                best_score = score
-                                best_cluster_idx = c_idx
+                            if abs(v_dist) < best_score:
+                                best_score = abs(v_dist)
+                                best_idx = c_idx
 
-                if best_cluster_idx is not None:
-                    fig_rect, is_rast = visual_clusters[best_cluster_idx]
-                    used_clusters.add(best_cluster_idx)
-                else:
-                    # Fallback: perkirakan area tepat di atas caption jika berupa diagram/plot tak tercluster
-                    fig_rect = (max(20.0, cx0 - 10), max(30.0, cy0 - 180), min(pw - 20.0, cx1 + 10), max(35.0, cy0 - 4))
-                    is_rast = False
+                if best_idx is not None:
+                    fig_rect = visual_clusters[best_idx]
+                    used_clusters.add(best_idx)
+                    protected_regions.append(
+                        ProtectedRegion(
+                            region_id=f"p{p_num}_fig{f_idx}",
+                            page_num=p_num,
+                            kind="figure",
+                            bbox=fig_rect,
+                            caption_block_id=cap.block_id,
+                        )
+                    )
 
-                fig_id = f"p{p_num}_fig{f_idx + 1}"
-                has_vec_text = False
-                for b in raw_blocks:
-                    if b.block_id == cap.block_id:
-                        continue
-                    if _overlap_ratio(b.bbox, fig_rect) >= 0.55:
-                        b.inside_figure_id = fig_id
-                        b.role = "figure_text"
-                        b.alignment = "left"
-                        has_vec_text = True
-
-                # Render thumbnail gambar untuk pratinjau UI & klasifikasi Gemini Vision
-                clip = fitz.Rect(fig_rect)
-                clip.intersect(page.rect)
-                thumb_bytes = b""
-                if not clip.is_empty and clip.width > 10 and clip.height > 10:
-                    pix = page.get_pixmap(clip=clip, dpi=140)
-                    thumb_bytes = pix.tobytes("png")
-
-                # Heuristik awal: jika ada cukup banyak vector text & bukan raster plot -> kandidat translate
-                fig_region = FigureRegion(
-                    figure_id=fig_id,
-                    page_num=p_num,
-                    bbox=fig_rect,
-                    caption_block_id=cap.block_id,
-                    caption_text=cap.original_text,
-                    has_vector_text=has_vec_text,
-                    is_raster=is_rast,
-                    action="keep",
-                    ai_reason="Default: pertahankan visual asli (hanya caption diterjemahkan).",
-                    thumbnail_png=thumb_bytes,
+            # Lindungi juga cluster gambar/diagram lain yang tidak terikat caption
+            for c_idx, cl_rect in enumerate(visual_clusters):
+                if c_idx in used_clusters:
+                    continue
+                # Jangan lindungi jika itu cuma kotak banner/callout yang berisi teks banner/callout
+                if any(b.role in ("banner", "callout") and _overlap_ratio(b.bbox, cl_rect) >= 0.6 for b in raw_blocks):
+                    continue
+                protected_regions.append(
+                    ProtectedRegion(region_id=f"p{p_num}_vis{c_idx}", page_num=p_num, kind="figure", bbox=cl_rect)
                 )
-                figures.append(fig_region)
+
+            # Tandai semua teks di dalam area gambar/tabel terlindungi agar TIDAK pernah diterjemahkan
+            fig_tbl_regions = [r for r in protected_regions if r.kind in ("figure", "table")]
+            for b in raw_blocks:
+                if b.role in ("caption", "banner", "callout", "watermark", "footer"):
+                    continue
+                for reg in fig_tbl_regions:
+                    if _overlap_ratio(b.bbox, reg.bbox) >= 0.45:
+                        b.role = "table_protected" if reg.kind == "table" else "figure_protected"
+                        b.skip_translation = True
+                        break
 
             ordered_blocks, num_cols = _assign_reading_order(raw_blocks, pw, ph)
 
-            # Tandai blok referensi agar tidak diterjemahkan bila user mengaktifkan opsi
+            # Tandai daftar referensi agar tetap asli
             for b in ordered_blocks:
                 if b.role in ("heading", "body") and REF_HEADING_RE.match(b.original_text):
                     in_references = True
@@ -544,7 +674,7 @@ def extract_document_layout(pdf_path: str, keep_references_original: bool = True
                     height=ph,
                     num_columns=num_cols,
                     blocks=ordered_blocks,
-                    figures=figures,
+                    protected_regions=protected_regions,
                 )
             )
 

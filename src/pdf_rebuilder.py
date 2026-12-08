@@ -1,85 +1,190 @@
-"""Rekonstruksi PDF hasil terjemahan dengan mempertahankan layout, warna, kolom, dan gambar selektif."""
+"""Rekonstruksi PDF layout-preserving: tipografi presisi, render variabel LaTeX inline, & proteksi 100% Gambar/Tabel/Persamaan."""
 
 from __future__ import annotations
 
 import html
-import io
-from typing import Callable, Dict, List, Optional, Tuple
+import re
+from typing import Callable, List, Optional
 
 import pymupdf as fitz  # PyMuPDF
-from PIL import Image
 
 from .config import AppConfig
-from .models import BBox, DocumentAnalysis, FigureRegion, RGBTuple, SpanStyle, TextBlockItem
+from .models import DocumentAnalysis, RGBTuple, SpanStyle, TextBlockItem
+
+# Pemetaan simbol LaTeX ke Unicode matematika standar
+LATEX_SYMBOLS = {
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ",
+    r"\epsilon": "ϵ", r"\varepsilon": "ε", r"\zeta": "ζ", r"\eta": "η",
+    r"\theta": "θ", r"\vartheta": "ϑ", r"\iota": "ι", r"\kappa": "κ",
+    r"\lambda": "λ", r"\mu": "μ", r"\nu": "ν", r"\xi": "ξ",
+    r"\pi": "π", r"\rho": "ρ", r"\sigma": "σ", r"\tau": "τ",
+    r"\upsilon": "υ", r"\phi": "ϕ", r"\varphi": "φ", r"\chi": "χ",
+    r"\psi": "ψ", r"\omega": "ω",
+    r"\Gamma": "Γ", r"\Delta": "Δ", r"\Theta": "Θ", r"\Lambda": "Λ",
+    r"\Xi": "Ξ", r"\Pi": "Π", r"\Sigma": "Σ", r"\Upsilon": "Υ",
+    r"\Phi": "Φ", r"\Psi": "Ψ", r"\Omega": "Ω",
+    r"\pm": "±", r"\mp": "∓", r"\times": "×", r"\cdot": "·", r"\div": "÷",
+    r"\leq": "≤", r"\le": "≤", r"\geq": "≥", r"\ge": "≥",
+    r"\neq": "≠", r"\ne": "≠", r"\approx": "≈", r"\sim": "∼",
+    r"\simeq": "≃", r"\equiv": "≡", r"\propto": "∝", r"\infty": "∞",
+    r"\partial": "∂", r"\nabla": "∇", r"\sum": "∑", r"\prod": "∏",
+    r"\int": "∫", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂",
+    r"\subseteq": "⊆", r"\cup": "∪", r"\cap": "∩", r"\forall": "∀",
+    r"\exists": "∃", r"\rightarrow": "→", r"\to": "→", r"\leftarrow": "←",
+    r"\leftrightarrow": "↔", r"\Rightarrow": "⇒", r"\Leftrightarrow": "⇔",
+    r"\circ": "°", r"\degree": "°", r"\prime": "′", r"\ldots": "…",
+    r"\cdots": "⋯", r"\perp": "⊥", r"\parallel": "∥", r"\angle": "∠",
+    r"\otimes": "⊗", r"\oplus": "⊕", r"\dagger": "†", r"\ast": "*",
+    r"\star": "⋆", r"\hat": "", r"\tilde": "", r"\bar": "", r"\vec": "",
+}
+
+INLINE_MATH_RE = re.compile(r"(?<!\\)\$([^$\n]+?)(?<!\\)\$")
 
 
 def _rgb_hex(rgb: RGBTuple) -> str:
     return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
 
 
-def _sample_bg_color_from_png(png_bytes: bytes, norm_box: List[float]) -> RGBTuple:
-    """Mengambil warna dominan pinggiran box label pada gambar raster untuk masking yang mulus."""
-    if not png_bytes:
-        return (255, 255, 255)
-    try:
-        im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-        w, h = im.size
-        ymin, xmin, ymax, xmax = norm_box
-        x0 = max(0, min(w - 1, int(xmin / 1000.0 * w)))
-        y0 = max(0, min(h - 1, int(ymin / 1000.0 * h)))
-        x1 = max(x0 + 1, min(w, int(xmax / 1000.0 * w)))
-        y1 = max(y0 + 1, min(h, int(ymax / 1000.0 * h)))
+def _convert_latex_expr_to_html(expr: str) -> str:
+    """Mengubah ekspresi LaTeX inline (isi $...$) menjadi HTML tipografi matematika (serif italic, sub/sup, simbol)."""
+    s = expr.strip()
 
-        samples: List[Tuple[int, int, int]] = []
-        for x in range(x0, x1, max(1, (x1 - x0) // 6)):
-            samples.append(im.getpixel((x, y0)))
-            samples.append(im.getpixel((x, y1 - 1)))
-        for y in range(y0, y1, max(1, (y1 - y0) // 4)):
-            samples.append(im.getpixel((x0, y)))
-            samples.append(im.getpixel((x1 - 1, y)))
-        if not samples:
-            return (255, 255, 255)
-        r = sum(p[0] for p in samples) // len(samples)
-        g = sum(p[1] for p in samples) // len(samples)
-        b = sum(p[2] for p in samples) // len(samples)
-        return (r, g, b)
-    except Exception:
-        return (255, 255, 255)
+    # \frac{a}{b} -> (a/b)
+    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1/\2)", s)
+    # \sqrt{x} -> √(x)
+    s = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"√(\1)", s)
+
+    # Simpan blok \mathrm / \text / \mathbf / \boldsymbol dengan placeholder aman
+    tokens: List[str] = []
+
+    def _stash(html_fragment: str) -> str:
+        idx = len(tokens)
+        tokens.append(html_fragment)
+        return f"\x00TOK{idx}\x00"
+
+    s = re.sub(
+        r"\\(?:mathrm|text|operatorname)\s*\{([^{}]+)\}",
+        lambda m: _stash(f'<span style="font-style:normal;">{html.escape(m.group(1))}</span>'),
+        s,
+    )
+    s = re.sub(
+        r"\\(?:mathbf|bf)\s*\{([^{}]+)\}",
+        lambda m: _stash(f'<span style="font-style:normal;font-weight:bold;">{html.escape(m.group(1))}</span>'),
+        s,
+    )
+    s = re.sub(
+        r"\\(?:boldsymbol|bm)\s*\{([^{}]+)\}",
+        lambda m: _stash(f'<span style="font-style:italic;font-weight:bold;">{html.escape(m.group(1))}</span>'),
+        s,
+    )
+
+    # Ganti perintah simbol LaTeX terpanjang lebih dahulu
+    for cmd in sorted(LATEX_SYMBOLS.keys(), key=len, reverse=True):
+        s = re.sub(re.escape(cmd) + r"(?![A-Za-z])", LATEX_SYMBOLS[cmd], s)
+
+    # Hapus spasi LaTeX (\, \; \: \!) dan backslash tak dikenal
+    s = re.sub(r"\\[,;:!\s]", " ", s)
+    s = s.replace(r"\left", "").replace(r"\right", "")
+
+    # Escape HTML sebelum membungkus sub/sup & variabel italic
+    s = html.escape(s)
+
+    # Superscript ^{...} dan ^x
+    s = re.sub(r"\^\{([^{}]+)\}", lambda m: f"<sup>{m.group(1)}</sup>", s)
+    s = re.sub(r"\^([A-Za-z0-9°′*+\-])", lambda m: f"<sup>{m.group(1)}</sup>", s)
+
+    # Subscript _{...} dan _x
+    s = re.sub(r"_\{([^{}]+)\}", lambda m: f"<sub>{m.group(1)}</sub>", s)
+    s = re.sub(r"_([A-Za-z0-9+\-])", lambda m: f"<sub>{m.group(1)}</sub>", s)
+
+    # Hapus sisa kurung kurawal pengelompokan LaTeX
+    s = s.replace("{", "").replace("}", "")
+
+    # Miringkan variabel huruf Latin di luar tag HTML dan placeholder
+    parts = re.split(r"(<[^>]+>|\x00TOK\d+\x00)", s)
+    styled_parts: List[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("<") or part.startswith("\x00TOK"):
+            styled_parts.append(part)
+        else:
+            # Variabel 1-2 huruf atau huruf tunggal di dalam rumus dimiringkan sesuai konvensi LaTeX
+            styled_parts.append(re.sub(r"([A-Za-z]+)", r"<i>\1</i>", part))
+    out = "".join(styled_parts)
+
+    # Kembalikan placeholder
+    for idx, frag in enumerate(tokens):
+        out = out.replace(f"\x00TOK{idx}\x00", frag)
+
+    return f'<span style="font-family:\'Times New Roman\',Georgia,serif;">{out}</span>'
+
+
+def render_inline_latex_to_html(text: str) -> str:
+    """Mengonversi seluruh blok teks prosa menjadi HTML aman sambil merender LaTeX inline `$...$`."""
+    chunks: List[str] = []
+    last_end = 0
+    for m in INLINE_MATH_RE.finditer(text):
+        if m.start() > last_end:
+            plain = text[last_end : m.start()].replace(r"\$", "$")
+            chunks.append(html.escape(plain))
+        chunks.append(_convert_latex_expr_to_html(m.group(1)))
+        last_end = m.end()
+    if last_end < len(text):
+        plain = text[last_end:].replace(r"\$", "$")
+        chunks.append(html.escape(plain))
+    return "".join(chunks).replace("\n", "<br/>")
+
+
+def _select_font_family(st: SpanStyle) -> str:
+    """Memilih keluarga font Windows yang paling dekat dengan template font asli paper."""
+    if st.is_condensed and not st.is_serif:
+        return '"Arial Narrow", "Segoe UI", Arial, sans-serif'
+    if not st.is_serif:
+        return '"Segoe UI", Arial, Helvetica, sans-serif'
+    low = st.font_name.lower()
+    if "georgia" in low or "palatino" in low or "book" in low:
+        return 'Georgia, "Times New Roman", serif'
+    return '"Times New Roman", Georgia, serif'
 
 
 def _build_block_html(block: TextBlockItem) -> str:
-    """Membentuk HTML terformat untuk satu blok teks (mendukung run-in heading & alignment)."""
+    """Membentuk HTML terformat dengan gaya heading, run-in subheading, indent, dan inline LaTeX."""
     text = block.effective_text().strip()
     st = block.primary_style
 
-    # Tangani run-in heading (mis. "Rute Teknis A: Pendekatan ini...")
+    if st.is_all_caps and block.role in ("heading", "banner"):
+        text = text.upper()
+
+    # Tangani inline run-in heading (mis. "Rute Teknis: Pendekatan ini...")
     if block.run_in_prefix and block.run_in_style and ":" in text:
         idx = text.find(":")
-        if 1 <= idx <= 130:
-            head = html.escape(text[: idx + 1])
-            tail = html.escape(text[idx + 1 :])
+        if 1 <= idx <= 135:
+            head_html = render_inline_latex_to_html(text[: idx + 1])
+            tail_html = render_inline_latex_to_html(text[idx + 1 :])
             rs = block.run_in_style
             head_weight = "bold" if rs.is_bold else "normal"
             head_style = "italic" if rs.is_italic else "normal"
             head_span = (
                 f'<span style="color:{_rgb_hex(rs.color_rgb)};'
-                f'font-weight:{head_weight};font-style:{head_style};">{head}</span>'
+                f'font-family:{_select_font_family(rs)};'
+                f'font-weight:{head_weight};font-style:{head_style};">{head_html}</span>'
             )
-            body_html = f"{head_span}{tail}"
+            body_html = f"{head_span}{tail_html}"
         else:
-            body_html = html.escape(text)
+            body_html = render_inline_latex_to_html(text)
     else:
-        body_html = html.escape(text)
+        body_html = render_inline_latex_to_html(text)
 
-    body_html = body_html.replace("\n", "<br/>")
     font_weight = "bold" if st.is_bold else "normal"
     font_style = "italic" if st.is_italic else "normal"
+    font_variant = "small-caps" if (st.is_small_caps and block.role == "heading") else "normal"
+    indent_css = f"text-indent:{block.first_line_indent:.2f}pt;" if block.first_line_indent >= 4.0 and block.role == "body" else ""
 
-    # Untuk banner atau heading kecil, jaga huruf kapital jika aslinya semua kapital
     return (
         f'<div style="color:{_rgb_hex(st.color_rgb)};'
         f'font-weight:{font_weight};font-style:{font_style};'
-        f'text-align:{block.alignment};">{body_html}</div>'
+        f'font-variant:{font_variant};text-align:{block.alignment};{indent_css}">{body_html}</div>'
     )
 
 
@@ -87,72 +192,77 @@ def _insert_fitted_html(
     page: fitz.Page,
     rect: fitz.Rect,
     block: TextBlockItem,
-    min_scale: float = 0.74,
+    min_scale: float = 0.84,
 ) -> None:
-    """Menyisipkan HTML ke dalam rect dengan penyesuaian ukuran font otomatis agar tidak meluber."""
+    """Menyisipkan HTML ke rect asli dengan menjaga ukuran font seragam dan mengisi ruang vertikal dengan rapi."""
     st = block.primary_style
-    font_family = '"Times New Roman", Georgia, serif' if st.is_serif else '"Segoe UI", Arial, Helvetica, sans-serif'
+    font_family = _select_font_family(st)
     html_str = _build_block_html(block)
 
-    # Beri sedikit ruang napas di batas bawah untuk blok normal jika memungkinkan
     target_rect = fitz.Rect(rect)
     if block.role in ("body", "caption", "metadata"):
-        target_rect.y1 += 2.5
-        target_rect.x1 += 1.5
+        target_rect.y1 += 2.0
+        target_rect.x1 += 1.2
 
-    # PyMuPDF insert_htmlbox mendukung parameter scale_low (0 = auto-scale hingga muat!)
-    # Kita gunakan scale_low = min_scale, dan jika masih sempit, perluas sedikit rect atau turunkan scale_low.
     base_size = max(5.5, st.font_size)
-    line_height = 1.16 if block.role in ("body", "metadata", "callout") else 1.12
+    orig_lh = max(1.04, min(1.48, block.line_height_ratio))
 
-    css = (
-        f"body, div {{ font-family: {font_family}; font-size: {base_size:.2f}pt; "
-        f"line-height: {line_height}; margin: 0; padding: 0; }}"
-    )
+    def _make_css(fs: float, lh: float) -> str:
+        return (
+            f"body, div {{ font-family: {font_family}; font-size: {fs:.2f}pt; "
+            f"line-height: {lh:.3f}; margin: 0; padding: 0; }}"
+        )
 
+    # Coba render langsung dengan ukuran & line-height persis template asli (tanpa mengecilkan font dulu)
     try:
-        spare, scale = page.insert_htmlbox(target_rect, html_str, css=css, scale_low=min_scale)
-        if spare < 0:
-            # Coba satu kali lagi dengan scale_low lebih rendah agar tidak terpotong
-            expanded = fitz.Rect(target_rect)
-            expanded.y1 += 4.0
-            page.insert_htmlbox(expanded, html_str, css=css, scale_low=0.55)
+        spare, _scale = page.insert_htmlbox(
+            target_rect,
+            html_str,
+            css=_make_css(base_size, orig_lh),
+            scale_low=0.98,
+        )
+        if spare >= 0:
+            return
     except TypeError:
-        # Fallback jika versi PyMuPDF tidak mendukung scale_low
+        pass
+
+    # Jika sedikit meluber, coba sedikit rapatkan line-height terlebih dahulu sebelum mengecilkan font
+    tight_lh = max(1.02, orig_lh * 0.94)
+    try:
+        spare, _scale = page.insert_htmlbox(
+            target_rect,
+            html_str,
+            css=_make_css(base_size, tight_lh),
+            scale_low=min_scale,
+        )
+        if spare >= 0:
+            return
+        # Fallback terakhir bila teks benar-benar padat
+        expanded = fitz.Rect(target_rect)
+        expanded.y1 += 3.5
+        page.insert_htmlbox(expanded, html_str, css=_make_css(base_size, tight_lh), scale_low=0.62)
+    except TypeError:
         scale = 1.0
         while scale >= min_scale:
-            fs = base_size * scale
-            css_try = (
-                f"body, div {{ font-family: {font_family}; font-size: {fs:.2f}pt; "
-                f"line-height: {line_height}; margin: 0; padding: 0; }}"
-            )
-            res = page.insert_htmlbox(target_rect, html_str, css=css_try)
+            res = page.insert_htmlbox(target_rect, html_str, css=_make_css(base_size * scale, tight_lh))
             spare = res[0] if isinstance(res, tuple) else res
             if spare >= 0:
                 return
-            scale -= 0.05
-        # Render terakhir pada skala minimum
-        fs = base_size * 0.65
-        css_last = (
-            f"body, div {{ font-family: {font_family}; font-size: {fs:.2f}pt; "
-            f"line-height: {line_height}; margin: 0; padding: 0; }}"
-        )
-        page.insert_htmlbox(target_rect, html_str, css=css_last)
+            scale -= 0.04
+        page.insert_htmlbox(target_rect, html_str, css=_make_css(base_size * 0.72, tight_lh))
 
 
 def rebuild_translated_pdf(
     analysis: DocumentAnalysis,
     output_path: str,
     config: AppConfig,
-    raster_figure_overlays: Optional[Dict[str, List[Dict[str, object]]]] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> str:
-    """Membangun PDF output dari PDF sumber dengan mengganti teks secara presisi."""
+    """Membangun PDF output dengan menjaga 100% Gambar, Tabel, Persamaan asli serta tipografi template."""
     doc = fitz.open(analysis.source_path)
     try:
         total_pages = len(doc)
-        raster_overlays = raster_figure_overlays or {}
 
         for page_idx in range(total_pages):
             if cancel_check and cancel_check():
@@ -162,9 +272,7 @@ def rebuild_translated_pdf(
             if progress_cb:
                 progress_cb(page_idx, total_pages, f"Menyusun layout halaman {page_idx + 1}/{total_pages}...")
 
-            fig_action_map = {f.figure_id: f.action for f in p_data.figures}
-            keep_fig_rects = [fitz.Rect(f.bbox) for f in p_data.figures if f.action == "keep"]
-
+            protected_rects = [fitz.Rect(r.bbox) for r in p_data.protected_regions]
             blocks_to_render: List[TextBlockItem] = []
 
             for blk in p_data.blocks:
@@ -172,44 +280,41 @@ def rebuild_translated_pdf(
                 if blk_rect.is_empty or blk_rect.width <= 1.0 or blk_rect.height <= 1.0:
                     continue
 
-                # Watermark: hapus jika opsi aktif, dan jangan render ulang
                 if blk.role == "watermark":
                     if config.remove_ieee_watermark:
                         page.add_redact_annot(blk_rect, fill=None)
                     continue
 
-                # Referensi / skip lain: biarkan utuh tanpa redact
-                if blk.skip_translation:
+                # Lindungi Gambar, Tabel, Persamaan, Referensi, dan blok skip lainnya
+                if blk.skip_translation or blk.role in (
+                    "figure_protected",
+                    "table_protected",
+                    "equation_protected",
+                    "reference",
+                ):
                     continue
 
-                # Teks di dalam gambar: hanya redact & render ulang jika figure.action == "translate"
-                if blk.inside_figure_id is not None:
-                    if fig_action_map.get(blk.inside_figure_id, "keep") != "translate":
-                        continue
-
-                # Pengaman tambahan: jangan redact area yang masuk ke dalam gambar yang dipertahankan
-                if blk.inside_figure_id is None and any(blk_rect.intersects(kr) and blk.role != "caption" for kr in keep_fig_rects):
+                # Pengaman spasial tambahan terhadap area Gambar/Tabel/Persamaan
+                if blk.role not in ("caption", "banner", "callout"):
                     blk_area = max(1.0, blk_rect.get_area())
-                    skip_due_to_fig = False
-                    for kr in keep_fig_rects:
-                        inter = fitz.Rect(blk_rect).intersect(kr)
-                        if not inter.is_empty and (inter.get_area() / blk_area) > 0.45:
-                            skip_due_to_fig = True
+                    hits_protected = False
+                    for pr in protected_rects:
+                        inter = fitz.Rect(blk_rect).intersect(pr)
+                        if not inter.is_empty and (inter.get_area() / blk_area) > 0.40:
+                            hits_protected = True
                             break
-                    if skip_due_to_fig:
+                    if hits_protected:
                         continue
 
-                # Redact teks lama saja, TANPA menutup kotak latar/garis/gambar
                 page.add_redact_annot(blk_rect, fill=None)
                 blocks_to_render.append(blk)
 
-            # Terapkan redaksi hanya pada teks (pertahankan gambar & garis vektor!)
+            # Hapus teks asli saja (pertahankan gambar, tabel, persamaan, kotak latar, dan garis!)
             page.apply_redactions(
                 images=fitz.PDF_REDACT_IMAGE_NONE,
                 graphics=fitz.PDF_REDACT_LINE_ART_NONE,
             )
 
-            # Render ulang seluruh blok teks terjemahan di posisinya masing-masing
             for blk in blocks_to_render:
                 _insert_fitted_html(
                     page=page,
@@ -217,40 +322,6 @@ def rebuild_translated_pdf(
                     block=blk,
                     min_scale=config.min_font_scale,
                 )
-
-            # Tangani overlay untuk gambar raster yang secara eksplisit diset "translate"
-            for fig in p_data.figures:
-                if fig.action == "translate" and not fig.has_vector_text and fig.figure_id in raster_overlays:
-                    fx0, fy0, fx1, fy1 = fig.bbox
-                    fw = fx1 - fx0
-                    fh = fy1 - fy0
-                    if fw <= 2 or fh <= 2:
-                        continue
-                    for lbl in raster_overlays[fig.figure_id]:
-                        box = lbl["box_2d"]  # [ymin, xmin, ymax, xmax] 0..1000
-                        tr_text = str(lbl["translated"])
-                        ymin, xmin, ymax, xmax = box
-                        lrect = fitz.Rect(
-                            fx0 + (xmin / 1000.0) * fw,
-                            fy0 + (ymin / 1000.0) * fh,
-                            fx0 + (xmax / 1000.0) * fw,
-                            fy0 + (ymax / 1000.0) * fh,
-                        )
-                        if lrect.is_empty or lrect.width <= 2 or lrect.height <= 2:
-                            continue
-                        bg = _sample_bg_color_from_png(fig.thumbnail_png, box)
-                        bg_float = (bg[0] / 255.0, bg[1] / 255.0, bg[2] / 255.0)
-                        lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
-                        txt_color = "#111111" if lum > 135 else "#ffffff"
-
-                        page.draw_rect(lrect, color=bg_float, fill=bg_float)
-                        font_sz = max(5.5, min(9.5, lrect.height * 0.72))
-                        html_lbl = f'<div style="color:{txt_color};text-align:center;">{html.escape(tr_text)}</div>'
-                        css_lbl = f'div {{ font-family: "Segoe UI", Arial, sans-serif; font-size: {font_sz:.2f}pt; line-height: 1.05; margin: 0; }}'
-                        try:
-                            page.insert_htmlbox(lrect, html_lbl, css=css_lbl, scale_low=0.55)
-                        except TypeError:
-                            page.insert_htmlbox(lrect, html_lbl, css=css_lbl)
 
         doc.save(output_path, garbage=4, deflate=True)
     finally:

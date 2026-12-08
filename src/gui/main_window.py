@@ -32,8 +32,6 @@ from PySide6.QtWidgets import (
 from ..config import AVAILABLE_MODELS, AppConfig, DEFAULT_MODEL
 from ..gemini_translator import (
     ConversionCancelled,
-    classify_figures_with_gemini,
-    extract_and_translate_raster_figure_labels,
     test_gemini_connection,
     translate_document,
 )
@@ -189,24 +187,14 @@ class OneClickConvertWorker(QThread):
                 self.cancelled_sig.emit()
                 return
 
-            self.progress_sig.emit(8, "Membaca struktur layout & halaman PDF...")
+            self.progress_sig.emit(10, "Menganalisis layout, tipografi, gambar, tabel & persamaan...")
             analysis = extract_document_layout(
                 self.source_pdf,
                 keep_references_original=True,
             )
 
-            all_figs = [f for p in analysis.pages for f in p.figures]
-            if all_figs:
-                self.progress_sig.emit(18, f"Memeriksa {len(all_figs)} gambar/diagram secara otomatis...")
-                classify_figures_with_gemini(
-                    api_key=api_key,
-                    model_name=self.config.model_name,
-                    figures=all_figs,
-                    cancel_check=self._is_cancelled,
-                )
-
             def on_trans_progress(cur: int, tot: int, _msg: str) -> None:
-                pct = 25 + int((cur / max(1, tot)) * 55)
+                pct = 15 + int((cur / max(1, tot)) * 70)
                 self.progress_sig.emit(pct, f"Menerjemahkan halaman {min(cur + 1, tot)} dari {tot}...")
 
             translate_document(
@@ -217,23 +205,7 @@ class OneClickConvertWorker(QThread):
                 cancel_check=self._is_cancelled,
             )
 
-            raster_overlays: Dict[str, List[Dict[str, object]]] = {}
-            for fig in all_figs:
-                if self._is_cancelled():
-                    raise ConversionCancelled()
-                if fig.action == "translate" and not fig.has_vector_text:
-                    self.progress_sig.emit(84, "Menerjemahkan teks pada diagram...")
-                    try:
-                        raster_overlays[fig.figure_id] = extract_and_translate_raster_figure_labels(
-                            api_key=api_key,
-                            model_name=self.config.model_name,
-                            figure=fig,
-                            config=self.config,
-                        )
-                    except Exception:
-                        pass
-
-            self.progress_sig.emit(90, "Menyusun ulang PDF dengan layout asli...")
+            self.progress_sig.emit(90, "Menyusun ulang PDF sesuai template & layout asli...")
             tmp_dir = Path(tempfile.gettempdir()) / "jurnaltrans_id"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             src_stem = Path(self.source_pdf).stem
@@ -243,7 +215,6 @@ class OneClickConvertWorker(QThread):
                 analysis=analysis,
                 output_path=temp_out,
                 config=self.config,
-                raster_figure_overlays=raster_overlays,
                 cancel_check=self._is_cancelled,
             )
             self.progress_sig.emit(100, "Selesai!")
@@ -433,7 +404,7 @@ class MainWindow(QMainWindow):
         title0.setStyleSheet("font-size:23px;font-weight:800;color:#f8fafc;")
         p0_lay.addWidget(title0)
 
-        sub0 = QLabel("Layout asli terjaga, istilah teknis Inggris dipertahankan, dan gambar diproses secara selektif.")
+        sub0 = QLabel("Layout asli, gambar, tabel, dan persamaan dipertahankan. Istilah teknis Inggris & variabel LaTeX tetap rapi.")
         sub0.setAlignment(Qt.AlignCenter)
         sub0.setWordWrap(True)
         sub0.setStyleSheet("font-size:13px;color:#94a3b8;")

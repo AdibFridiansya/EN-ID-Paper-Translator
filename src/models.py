@@ -1,4 +1,4 @@
-"""Model data terstruktur untuk ekstraksi layout, blok teks, gambar, dan hasil terjemahan."""
+"""Model data terstruktur untuk ekstraksi layout, tipografi presisi, gambar, tabel, dan persamaan."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ BlockRole = Literal[
     "footer",
     "watermark",
     "reference",
-    "figure_text",
+    "figure_protected",
+    "table_protected",
+    "equation_protected",
 ]
-
-FigureAction = Literal["keep", "translate"]
 
 
 @dataclass
@@ -33,12 +33,15 @@ class SpanStyle:
     is_bold: bool = False
     is_italic: bool = False
     is_serif: bool = True
+    is_condensed: bool = False
+    is_small_caps: bool = False
+    is_all_caps: bool = False
     color_rgb: RGBTuple = (0, 0, 0)
 
 
 @dataclass
 class TextBlockItem:
-    """Satu blok teks pada halaman PDF dengan metadata posisi dan gaya."""
+    """Satu blok teks pada halaman PDF dengan metrik tipografi & geometri persis aslinya."""
 
     block_id: str
     page_num: int
@@ -50,9 +53,12 @@ class TextBlockItem:
     run_in_prefix: str = ""
     run_in_style: Optional[SpanStyle] = None
     bg_rgb: Optional[RGBTuple] = None
-    alignment: str = "left"  # left | center | right | justify
+    alignment: str = "justify"  # left | center | right | justify
+    first_line_indent: float = 0.0
+    line_height_ratio: float = 1.15
+    line_count: int = 1
+    target_chars: int = 0
     column_index: int = 0
-    inside_figure_id: Optional[str] = None
     skip_translation: bool = False
 
     def effective_text(self) -> str:
@@ -60,19 +66,14 @@ class TextBlockItem:
 
 
 @dataclass
-class FigureRegion:
-    """Area gambar/diagram beserta caption terkait pada halaman."""
+class ProtectedRegion:
+    """Area yang wajib dipertahankan 100% original (Gambar, Tabel, atau Persamaan)."""
 
-    figure_id: str
+    region_id: str
     page_num: int
+    kind: Literal["figure", "table", "equation"]
     bbox: BBox
     caption_block_id: Optional[str] = None
-    caption_text: str = ""
-    has_vector_text: bool = False
-    is_raster: bool = False
-    action: FigureAction = "keep"
-    ai_reason: str = ""
-    thumbnail_png: bytes = b""
 
 
 @dataclass
@@ -84,7 +85,7 @@ class PageLayoutData:
     height: float
     num_columns: int = 1
     blocks: List[TextBlockItem] = field(default_factory=list)
-    figures: List[FigureRegion] = field(default_factory=list)
+    protected_regions: List[ProtectedRegion] = field(default_factory=list)
 
 
 @dataclass
@@ -95,13 +96,9 @@ class DocumentAnalysis:
     total_pages: int
     pages: List[PageLayoutData] = field(default_factory=list)
     block_lookup: Dict[str, TextBlockItem] = field(default_factory=dict)
-    figure_lookup: Dict[str, FigureRegion] = field(default_factory=dict)
 
     def rebuild_lookups(self) -> None:
         self.block_lookup = {}
-        self.figure_lookup = {}
         for p in self.pages:
             for b in p.blocks:
                 self.block_lookup[b.block_id] = b
-            for f in p.figures:
-                self.figure_lookup[f.figure_id] = f

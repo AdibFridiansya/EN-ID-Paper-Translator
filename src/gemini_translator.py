@@ -1,4 +1,4 @@
-"""Mesin penerjemah konteks-sadar dan klasifikasi gambar berbasis Google Gemini API."""
+"""Mesin penerjemah konteks-sadar berbasis Google Gemini API (Hybrid Teknis, Inline LaTeX, & Layout Length Matching)."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from google import genai
 from google.genai import types
 
 from .config import AppConfig, DEFAULT_MODEL, DEFAULT_SECTION_MAP
-from .models import DocumentAnalysis, FigureRegion, TextBlockItem
+from .models import DocumentAnalysis, TextBlockItem
 
 
 class ConversionCancelled(Exception):
     """Dilemparkan ketika pengguna membatalkan proses konversi."""
 
 
-def _make_client(api_key: str, timeout_ms: int = 45000) -> genai.Client:
+def _make_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
     """Membuat Gemini Client dengan HTTP timeout eksplisit agar tidak pernah hang."""
     return genai.Client(
         api_key=api_key.strip(),
@@ -57,34 +57,35 @@ def _build_system_instruction(config: AppConfig) -> str:
     terms_list = ", ".join(config.keep_english_terms[:120]) if config.keep_english_terms else "(otomatis sesuai konteks)"
     custom_map = config.custom_term_mappings.strip() or "(tidak ada)"
 
-    return f"""Anda adalah penerjemah profesional jurnal ilmiah internasional (khususnya format IEEE / akademik) dari Bahasa Inggris ke Bahasa Indonesia baku (sesuai KBBI/EYD).
+    return f"""Anda adalah penerjemah profesional jurnal ilmiah internasional (format IEEE / akademik) dari Bahasa Inggris ke Bahasa Indonesia baku (EYD/KBBI).
 
-ATURAN WAJIB PENERJEMAHAN (GAYA HYBRID TEKNIS):
-1. Terjemahkan struktur kalimat, kata kerja, kata penghubung, dan narasi umum ke dalam Bahasa Indonesia akademis yang alami, formal, dan mengalir.
-2. PERTAHANKAN istilah-istilah teknis domain ({config.domain_profile}) dalam Bahasa Inggris ASLI tanpa diterjemahkan ke Bahasa Indonesia jika memang lebih lazim atau lebih tepat secara teknis disebut dalam bahasa Inggris.
-   - Daftar istilah yang WAJIB dipertahankan dalam Bahasa Inggris (dan istilah sejenisnya di bidang yang sama):
+ATURAN WAJIB PENERJEMAHAN:
+1. GAYA HYBRID TEKNIS:
+   - Terjemahkan struktur kalimat, kata kerja, kata penghubung, dan narasi umum ke Bahasa Indonesia akademis yang formal, jernih, dan mengalir alami.
+   - PERTAHANKAN istilah teknis domain ({config.domain_profile}) dalam Bahasa Inggris ASLI tanpa diterjemahkan jika memang lebih tepat/lazim dalam bahasa Inggris:
      {terms_list}
-   - Terapkan gaya frasa campuran alami, contoh:
+   - Contoh frasa campuran alami:
      * "high-dynamic characteristics of LEO satellites" -> "karakteristik high-dynamic satelit LEO"
      * "high-performance miniaturized conformal antenna" -> "antena conformal miniatur high-performance"
      * "on-demand scheduling of extremely narrow beams for random access (RA)" -> "on-demand scheduling extremely narrow beams untuk random access (RA)"
-     * "ubiquitous connectivity demands of the future 6G Internet of Things (IoT)" -> "kebutuhan konektivitas ubiquitous dari Internet of Things (IoT) 6G di masa depan"
-3. Pemetaan istilah khusus pengguna (patuhi persis):
+2. PEMETAAN ISTILAH KHUSUS PENGGUNA:
 {custom_map}
-4. Judul bagian struktural utama diterjemahkan:
-   - ABSTRACT -> ABSTRAK
-   - INTRODUCTION -> PENDAHULUAN
-   - CONCLUSION -> KESIMPULAN
-   - REFERENCES -> REFERENSI
-   - BIOGRAPHIES -> BIOGRAFI
-   - FIGURE X. / Fig. X. -> GAMBAR X.
-5. Jangan menerjemahkan nama produk, nama satelit, nama chipset, nama institusi, email, sitasi [1], [2], angka, atau satuan (500km, ±48kHz, 3.1dBi, -13.5dB).
-6. Untuk metadata penulis/tanggal: terjemahkan labelnya (mis. "Date of Publication" -> "Tanggal Publikasi", "corresponding author" -> "penulis korespondensi", nama bulan ke Bahasa Indonesia, "China" -> "Tiongkok"), tetapi pertahankan gelar akademik (B.S., M.S., Ph.D.), jabatan (Senior Engineer, Chief Scientist, Researcher), dan nama institusi.
-7. PENTING UNTUK LAYOUT:
-   - Setiap blok memiliki panjang ruang kolom terbatas. Usahakan terjemahan padat, ringkas, dan tidak bertele-tele agar muat rapi di bounding box kolom asli.
-   - Jika suatu blok memiliki tanda titik dua ":" di awal kalimat (run-in heading), pertahankan struktur "Subjudul:" tersebut di awal kalimat hasil terjemahan.
-   - Jika kalimat terpotong di akhir blok sebelumnya dan berlanjut di blok berikutnya, terjemahkan bagian masing-masing blok secara selaras agar terbaca menyambung dengan rapi.
-8. Kembalikan HANYA JSON valid sesuai skema yang diminta."""
+3. VARIABEL PERSAMAAN & NOTASI MATEMATIKA (GUNAKAN LATEX INLINE):
+   - Apabila di dalam kalimat prosa terdapat variabel persamaan, indeks, simbol Yunani, atau ekspresi matematika (contoh: x_i, 2N+1, Δt, Φ=0°, α, β, SNR, N_0, P_e, f(t), H_k, ±48 kHz), WAJIB tuliskan variabel/ekspresi persamaan tersebut menggunakan notasi LaTeX inline `$...$` (misal: `$x_i$`, `$2N+1$`, `$\\Delta t$`, `$\\Phi = 0^\\circ$`, `$\\alpha$`, `$P_e$`, `$\\mathbf{{H}}$`).
+   - JANGAN menerjemahkan nama variabel matematika atau mengubah huruf kapital/kecilnya.
+   - Untuk satuan biasa tanpa variabel persamaan (mis. 500km, 3.1dBi, 120KHz) atau sitasi ([1], [2]), biarkan apa adanya tanpa perlu dibungkus `$...$`.
+4. PENYELARASAN PANJANG TEKS AGAR SESUAI HALAMAN (ZERO WHITESPACE / NO OVERFLOW):
+   - Setiap blok menyertakan `target_chars` (panjang karakter blok aslinya) dan `line_count` (jumlah baris asli).
+   - SESUAIKAN kepadatan kalimat Bahasa Indonesia (tambahkan penjelas akademis yang akurat dan tidak mengubah makna jika terjemahan terlalu singkat, atau ringkas frasa secara halus jika terlalu panjang) sehingga panjang karakter hasil terjemahan SANGAT MENDEKATI `target_chars` (ideal 95%–104% dari `target_chars`).
+   - Tujuannya agar paragraf mengisi tinggi kolom/halaman persis seperti template aslinya tanpa meninggalkan ruang kosong di bawah halaman dan tanpa meluber keluar kolom.
+5. HEADING, CAPTION, METADATA & KESINAMBUNGAN:
+   - Judul bagian utama: ABSTRACT -> ABSTRAK, INTRODUCTION -> PENDAHULUAN, CONCLUSION -> KESIMPULAN, REFERENCES -> REFERENSI, BIOGRAPHIES -> BIOGRAFI.
+   - Caption gambar/tabel: FIGURE X. / Fig. X. -> GAMBAR X., TABLE I. / Table 1. -> TABEL I. / TABEL 1.
+   - Jika `is_all_caps` bernilai true, pertahankan gaya HURUF KAPITAL pada heading tersebut.
+   - Jika `has_run_in_prefix` bernilai true, pertahankan format "Subjudul:" di awal paragraf hasil terjemahan.
+   - Jangan menerjemahkan nama produk, satelit, chipset, institusi, email, atau gelar akademik (B.S., M.S., Ph.D., Senior Engineer).
+   - Jika kalimat terpotong di akhir blok sebelumnya dan berlanjut di blok berikutnya, selaraskan terjemahannya agar mengalir menyambung antar-kolom/halaman.
+6. Kembalikan HANYA JSON valid sesuai skema yang diminta."""
 
 
 def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
@@ -103,70 +104,8 @@ def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
         return False, f"Gagal terhubung: {exc}"
 
 
-def classify_figures_with_gemini(
-    api_key: str,
-    model_name: str,
-    figures: List[FigureRegion],
-    progress_cb: Optional[Callable[[str], None]] = None,
-    cancel_check: Optional[Callable[[], bool]] = None,
-) -> None:
-    """Menggunakan Gemini Vision untuk merekomendasikan gambar mana yang diterjemahkan vs dipertahankan."""
-    if not figures:
-        return
-    client = _make_client(api_key, timeout_ms=30000)
-
-    prompt = (
-        "Anda sedang menganalisis gambar dari sebuah jurnal ilmiah berbahasa Inggris yang akan dikonversi ke Bahasa Indonesia.\n"
-        "Tentukan apakah isi teks DI DALAM gambar ini sebaiknya:\n"
-        "- 'translate': jika gambar adalah diagram alir konseptual, peta struktur organisasi paper, atau blok diagram berbasis teks sederhana yang jauh lebih membantu pembaca jika diterjemahkan.\n"
-        "- 'keep': jika gambar adalah grafik plot simulasi, kurva matematis, polar plot antena, foto, atau diagram skematik hardware yang label teknisnya sebaiknya dipertahankan asli agar integritas data terjaga.\n\n"
-        'Jawab dalam JSON valid: {"action": "keep" | "translate", "reason": "alasan singkat dalam Bahasa Indonesia"}.'
-    )
-
-    active_model = model_name or DEFAULT_MODEL
-    for idx, fig in enumerate(figures, start=1):
-        if cancel_check and cancel_check():
-            raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
-        if progress_cb:
-            progress_cb(f"Menganalisis gambar {idx}/{len(figures)} ({fig.figure_id})...")
-        if not fig.thumbnail_png:
-            continue
-
-        for attempt in range(2):
-            try:
-                resp = client.models.generate_content(
-                    model=active_model,
-                    contents=[
-                        types.Part.from_bytes(data=fig.thumbnail_png, mime_type="image/png"),
-                        f"Caption gambar: {fig.caption_text}\n\n{prompt}",
-                    ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.1,
-                    ),
-                )
-                data = _parse_json_safe(resp.text or "{}")
-                action = data.get("action", "keep")
-                if action not in ("keep", "translate"):
-                    action = "keep"
-                if action == "translate" and not fig.has_vector_text and not fig.is_raster:
-                    action = "keep"
-                fig.action = action  # type: ignore
-                fig.ai_reason = str(data.get("reason", "")).strip() or (
-                    "Diagram teks/struktur konseptual" if action == "translate" else "Grafik ilmiah/skematik teknis"
-                )
-                break
-            except Exception as exc:
-                if _should_fallback(str(exc)) and active_model != DEFAULT_MODEL and attempt == 0:
-                    active_model = DEFAULT_MODEL
-                    continue
-                fig.action = "keep"
-                fig.ai_reason = f"Fallback keep ({exc})"
-                break
-
-
 def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
-    """Menangani judul bagian tunggal yang sederhana tanpa perlu menebak."""
+    """Menangani judul bagian tunggal yang sederhana."""
     up = block.original_text.strip().upper()
     if up in DEFAULT_SECTION_MAP:
         return DEFAULT_SECTION_MAP[up]
@@ -185,6 +124,9 @@ def _translate_batch(
         {
             "block_id": b.block_id,
             "role": b.role,
+            "target_chars": b.target_chars,
+            "line_count": b.line_count,
+            "is_all_caps": b.primary_style.is_all_caps,
             "has_run_in_prefix": bool(b.run_in_prefix),
             "text": b.original_text,
         }
@@ -192,10 +134,11 @@ def _translate_batch(
     ]
 
     user_prompt = (
-        f"Konteks akhir halaman/kolom sebelumnya (HANYA untuk referensi kesinambungan kalimat, JANGAN dimasukkan ke output):\n"
+        f"Konteks akhir halaman/kolom sebelumnya (HANYA referensi kesinambungan kalimat, JANGAN dimasukkan ke output):\n"
         f"{prev_tail_context[-400:] if prev_tail_context else '(awal dokumen)'}\n\n"
-        f"Terjemahkan daftar blok teks berikut sesuai aturan sistem. Kembalikan JSON dengan format persis:\n"
-        f'{{"translations": [{{"block_id": "...", "text": "..."}}]}}\n\n'
+        f"Terjemahkan daftar blok teks berikut sesuai aturan sistem. Perhatikan `target_chars` pada tiap blok agar panjang hasil mendekati 95%-104% dari `target_chars`, "
+        f"dan bungkus variabel persamaan di dalam teks dengan LaTeX `$...$`.\n"
+        f'Kembalikan JSON dengan format persis: {{"translations": [{{"block_id": "...", "text": "..."}}]}}\n\n'
         f"DATA BLOK:\n{json.dumps(payload_items, ensure_ascii=False, indent=2)}"
     )
 
@@ -232,7 +175,6 @@ def _translate_batch(
             last_err = exc
             if _should_fallback(str(exc)) and active_model != DEFAULT_MODEL:
                 active_model = DEFAULT_MODEL
-            # Tunggu bertahap tetapi tetap responsif terhadap cancel
             delay_steps = int((1.5 * (attempt + 1)) * 5)
             for _ in range(delay_steps):
                 if cancel_check and cancel_check():
@@ -249,7 +191,7 @@ def translate_document(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> None:
-    """Menerjemahkan seluruh blok yang aktif per halaman dengan menjaga konteks antar-kolom."""
+    """Menerjemahkan seluruh blok teks prosa & caption per halaman (Gambar/Tabel/Persamaan tetap asli)."""
     client = _make_client(api_key, timeout_ms=50000)
     sys_instruction = _build_system_instruction(config)
 
@@ -262,22 +204,18 @@ def translate_document(
         if progress_cb:
             progress_cb(p_idx - 1, total_pages, f"Menerjemahkan halaman {p_idx} dari {total_pages}...")
 
-        fig_action_map = {f.figure_id: f.action for f in page_data.figures}
         translatable: List[TextBlockItem] = []
 
         for blk in page_data.blocks:
             if blk.skip_translation:
                 continue
-            if blk.inside_figure_id is not None:
-                if fig_action_map.get(blk.inside_figure_id, "keep") != "translate":
-                    continue
             quick = _apply_quick_rule_override(blk)
             if quick is not None:
                 blk.translated_text = quick
                 continue
             translatable.append(blk)
 
-        chunk_size = 20
+        chunk_size = 18
         for i in range(0, len(translatable), chunk_size):
             chunk = translatable[i : i + chunk_size]
             result_map = _translate_batch(
@@ -297,55 +235,3 @@ def translate_document(
 
     if progress_cb:
         progress_cb(total_pages, total_pages, "Penerjemahan teks selesai.")
-
-
-def extract_and_translate_raster_figure_labels(
-    api_key: str,
-    model_name: str,
-    figure: FigureRegion,
-    config: AppConfig,
-) -> List[Dict[str, object]]:
-    """Untuk gambar raster yang dipilih untuk diterjemahkan: deteksi teks & lokasinya (0-1000)."""
-    if not figure.thumbnail_png:
-        return []
-    client = _make_client(api_key, timeout_ms=40000)
-    sys_instruction = _build_system_instruction(config)
-
-    prompt = (
-        "Ekstrak semua label teks berbahasa Inggris di dalam gambar diagram ini, beserta bounding box relatif [ymin, xmin, ymax, xmax] "
-        "dalam skala 0 sampai 1000, lalu berikan terjemahan Bahasa Indonesia (tetap pertahankan istilah teknis Bahasa Inggris sesuai aturan).\n"
-        "Kembalikan JSON valid persis:\n"
-        '{"labels": [{"box_2d": [ymin, xmin, ymax, xmax], "original": "...", "translated": "..."}]}'
-    )
-    active_model = model_name or DEFAULT_MODEL
-    for attempt in range(2):
-        try:
-            resp = client.models.generate_content(
-                model=active_model,
-                contents=[
-                    types.Part.from_bytes(data=figure.thumbnail_png, mime_type="image/png"),
-                    prompt,
-                ],
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_instruction,
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-            )
-            data = _parse_json_safe(resp.text or "{}")
-            labels = data.get("labels", [])
-            cleaned: List[Dict[str, object]] = []
-            for item in labels:
-                if not isinstance(item, dict):
-                    continue
-                box = item.get("box_2d")
-                tr = str(item.get("translated", "")).strip()
-                if isinstance(box, list) and len(box) == 4 and tr:
-                    cleaned.append({"box_2d": [float(v) for v in box], "translated": tr})
-            return cleaned
-        except Exception as exc:
-            if _should_fallback(str(exc)) and active_model != DEFAULT_MODEL and attempt == 0:
-                active_model = DEFAULT_MODEL
-                continue
-            return []
-    return []
