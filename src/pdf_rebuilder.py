@@ -47,7 +47,15 @@ def _rgb_hex(rgb: RGBTuple) -> str:
 
 def _convert_latex_expr_to_html(expr: str) -> str:
     """Mengubah ekspresi LaTeX inline (isi $...$) menjadi HTML tipografi matematika (serif italic, sub/sup, simbol)."""
-    s = expr.strip()
+    # Pulihkan karakter kontrol SEBELUM strip() agar \theta/\beta/\frac/\rho/\nabla tidak terpotong oleh strip()
+    s = (
+        expr.replace("\t", r"\t")
+        .replace("\b", r"\b")
+        .replace("\f", r"\f")
+        .replace("\r", r"\r")
+        .replace("\n", r"\n")
+        .strip(" ")
+    )
 
     # \frac{a}{b} -> (a/b)
     s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1/\2)", s)

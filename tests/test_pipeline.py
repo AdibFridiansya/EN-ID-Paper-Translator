@@ -9,18 +9,27 @@ import pymupdf as fitz
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import AppConfig
+from src.gemini_translator import _parse_json_safe
 from src.pdf_extractor import extract_document_layout
 from src.pdf_rebuilder import rebuild_translated_pdf, render_inline_latex_to_html
 
 
 def test_inline_latex_rendering() -> None:
+    # Uji repair JSON dengan backslash LaTeX tunggal tak ter-escape
+    raw_bad_json = '{"translations": [{"block_id": "b1", "text": "fase $\\Phi$ dan $\\Delta t$ serta $\\theta$"}]}'
+    raw_unescaped = raw_bad_json.replace("\\\\", "\\")
+    parsed = _parse_json_safe(raw_unescaped)
+    assert parsed["translations"][0]["block_id"] == "b1"
+    rendered_from_json = render_inline_latex_to_html(parsed["translations"][0]["text"])
+    assert "Φ" in rendered_from_json and "Δ" in rendered_from_json and "θ" in rendered_from_json
+
     sample = r"Nilai offset Doppler $\Delta f$ pada sudut $\Phi = 0^\circ$ memenuhi $x_i = \alpha \cdot 2N + 1$ dengan daya $P_{tx}^2$."
     rendered = render_inline_latex_to_html(sample)
     assert "$" not in rendered, f"Masih ada simbol $ mentah: {rendered}"
     assert "\\Delta" not in rendered and "\\Phi" not in rendered and "\\alpha" not in rendered
     assert "Δ" in rendered and "Φ" in rendered and "α" in rendered and "°" in rendered
     assert "<sub>" in rendered and "<sup>" in rendered and "<i>" in rendered
-    print("Inline LaTeX HTML rendering PASSED!")
+    print("Inline LaTeX HTML & JSON escape repair PASSED!")
 
 
 def test_preserve_figures_tables_equations_and_typography() -> None:

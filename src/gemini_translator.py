@@ -26,27 +26,47 @@ def _make_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
     )
 
 
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+]
+
+
 def _parse_json_safe(raw: str) -> Dict[str, Any]:
-    """Mem-parsing JSON secara defensif (menghapus markdown fence bila ada)."""
+    """Mem-parsing JSON secara defensif (menghapus markdown fence & memperbaiki backslash LaTeX tak ter-escape)."""
     text = (raw or "").strip()
     if not text:
         return {}
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
+
+    def _try_loads(s: str) -> Optional[Dict[str, Any]]:
+        try:
+            parsed = json.loads(s)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            # Perbaiki backslash LaTeX tunggal seperti \Phi, \Delta, \alpha, \sigma yang bukan escape JSON valid
+            repaired = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r"\\\\", s)
             try:
-                parsed = json.loads(text[start : end + 1])
-                return parsed if isinstance(parsed, dict) else {}
+                parsed = json.loads(repaired)
+                return parsed if isinstance(parsed, dict) else None
             except json.JSONDecodeError:
-                return {}
-        return {}
+                return None
+
+    res = _try_loads(text)
+    if res is not None:
+        return res
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        res = _try_loads(text[start : end + 1])
+        if res is not None:
+            return res
+    return {}
 
 
 def _should_fallback(err_str: str) -> bool:
@@ -85,7 +105,7 @@ ATURAN WAJIB PENERJEMAHAN:
    - Jika `has_run_in_prefix` bernilai true, pertahankan format "Subjudul:" di awal paragraf hasil terjemahan.
    - Jangan menerjemahkan nama produk, satelit, chipset, institusi, email, atau gelar akademik (B.S., M.S., Ph.D., Senior Engineer).
    - Jika kalimat terpotong di akhir blok sebelumnya dan berlanjut di blok berikutnya, selaraskan terjemahannya agar mengalir menyambung antar-kolom/halaman.
-6. Kembalikan HANYA JSON valid sesuai skema yang diminta."""
+6. Kembalikan HANYA JSON valid sesuai skema yang diminta. Di dalam string JSON, semua backslash LaTeX WAJIB di-escape ganda (contoh: `\\Phi`, `\\Delta`, `\\alpha`, `\\theta`)."""
 
 
 def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
@@ -143,10 +163,16 @@ def _translate_batch(
     )
 
     last_err: Optional[Exception] = None
-    active_model = model_name or DEFAULT_MODEL
-    for attempt in range(4):
+    # Susun urutan model: model pilihan user terlebih dahulu, lalu model fallback aktif lainnya
+    model_chain: List[str] = []
+    for m in [model_name or DEFAULT_MODEL] + FALLBACK_MODELS:
+        if m and m not in model_chain:
+            model_chain.append(m)
+
+    for attempt in range(max(4, len(model_chain))):
         if cancel_check and cancel_check():
             raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+        active_model = model_chain[min(attempt, len(model_chain) - 1)]
         try:
             resp = client.models.generate_content(
                 model=active_model,
@@ -173,9 +199,7 @@ def _translate_batch(
             raise
         except Exception as exc:
             last_err = exc
-            if _should_fallback(str(exc)) and active_model != DEFAULT_MODEL:
-                active_model = DEFAULT_MODEL
-            delay_steps = int((1.5 * (attempt + 1)) * 5)
+            delay_steps = int((1.2 * (attempt + 1)) * 5)
             for _ in range(delay_steps):
                 if cancel_check and cancel_check():
                     raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
