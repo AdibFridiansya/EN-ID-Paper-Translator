@@ -1,10 +1,14 @@
-"""Mesin penerjemah konteks-sadar multi-provider: Google Gemini API & OpenRouter."""
+"""Mesin penerjemah konteks-sadar multi-provider: Google Gemini API & OpenRouter (dengan checkpoint & anti-hang)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -21,7 +25,7 @@ class ConversionCancelled(Exception):
     """Dilemparkan ketika pengguna membatalkan proses konversi."""
 
 
-def _make_gemini_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
+def _make_gemini_client(api_key: str, timeout_ms: int = 45000) -> genai.Client:
     """Membuat Gemini Client dengan HTTP timeout eksplisit agar tidak pernah hang."""
     return genai.Client(
         api_key=api_key.strip(),
@@ -84,11 +88,12 @@ def _call_openrouter_chat(
     api_key: str,
     model_name: str,
     messages: List[Dict[str, str]],
-    timeout_s: int = 55,
+    connect_timeout_s: float = 10.0,
+    read_timeout_s: float = 38.0,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
 ) -> str:
-    """Memanggil endpoint OpenAI-compatible OpenRouter dengan error handling bersih."""
+    """Memanggil endpoint OpenAI-compatible OpenRouter dengan connect+read timeout ketat."""
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
         "Content-Type": "application/json",
@@ -103,7 +108,12 @@ def _call_openrouter_chat(
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
 
-    resp = requests.post(OPENROUTER_CHAT_URL, headers=headers, json=payload, timeout=timeout_s)
+    resp = requests.post(
+        OPENROUTER_CHAT_URL,
+        headers=headers,
+        json=payload,
+        timeout=(connect_timeout_s, read_timeout_s),
+    )
     if resp.status_code >= 400:
         try:
             err_msg = resp.json().get("error", {}).get("message", resp.text)
@@ -115,11 +125,15 @@ def _call_openrouter_chat(
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("Respon OpenRouter tidak berisi choices.")
-    content = choices[0].get("message", {}).get("content", "")
+    msg_obj = choices[0].get("message", {}) or {}
+    content = msg_obj.get("content", "")
     if isinstance(content, list):
-        # Beberapa model mengembalikan array blok konten
         content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    return str(content or "").strip()
+    content_str = str(content or "").strip()
+    # Fallback jika model reasoning meletakkan JSON di field reasoning
+    if not content_str and msg_obj.get("reasoning"):
+        content_str = str(msg_obj.get("reasoning") or "").strip()
+    return content_str
 
 
 def _build_system_instruction(config: AppConfig) -> str:
@@ -170,7 +184,8 @@ def test_provider_connection(provider: str, api_key: str, model_name: str) -> Tu
                 api_key=api_key,
                 model_name=chosen,
                 messages=[{"role": "user", "content": "Reply with exact word: OK"}],
-                timeout_s=18,
+                connect_timeout_s=10.0,
+                read_timeout_s=18.0,
                 temperature=0.0,
                 max_tokens=16,
             )
@@ -204,6 +219,33 @@ def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
     return None
 
 
+def _checkpoint_path_for(source_pdf: str, provider: str) -> Path:
+    tmp_dir = Path(tempfile.gettempdir()) / "jurnaltrans_id"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    sig = f"{os.path.abspath(source_pdf)}|{provider}".encode("utf-8", errors="ignore")
+    digest = hashlib.sha1(sig).hexdigest()[:16]
+    return tmp_dir / f"ckpt_{digest}.json"
+
+
+def _load_checkpoint(ckpt_path: Path) -> Dict[str, str]:
+    if not ckpt_path.exists():
+        return {}
+    try:
+        with open(ckpt_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_checkpoint(ckpt_path: Path, cache: Dict[str, str]) -> None:
+    try:
+        with open(ckpt_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
 def _translate_batch(
     provider: str,
     api_key: str,
@@ -212,6 +254,7 @@ def _translate_batch(
     blocks: List[TextBlockItem],
     prev_tail_context: str = "",
     gemini_client: Optional[genai.Client] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, str]:
     payload_items = [
@@ -237,12 +280,16 @@ def _translate_batch(
     )
 
     prov = (provider or "gemini").strip().lower()
-    active_model = model_name.strip() or (DEFAULT_OPENROUTER_MODEL if prov == "openrouter" else DEFAULT_MODEL)
-    last_err: Optional[Exception] = None
+    chosen_model = model_name.strip() or (DEFAULT_OPENROUTER_MODEL if prov == "openrouter" else DEFAULT_MODEL)
+    # Khusus OpenRouter auto-router ('openrouter/free'), sediakan cadangan langsung jika upstream router lambat/429
+    or_rotations = ["openrouter/free", "nvidia/nemotron-3.5-lightning:free", "openrouter/free", "google/gemma-4-31b-it:free"]
 
+    last_err: Optional[Exception] = None
     for attempt in range(4):
         if cancel_check and cancel_check():
             raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+        active_model = or_rotations[attempt] if (prov == "openrouter" and chosen_model == "openrouter/free") else chosen_model
+
         try:
             if prov == "openrouter":
                 raw_text = _call_openrouter_chat(
@@ -252,7 +299,8 @@ def _translate_batch(
                         {"role": "system", "content": sys_instruction},
                         {"role": "user", "content": user_prompt},
                     ],
-                    timeout_s=60,
+                    connect_timeout_s=10.0,
+                    read_timeout_s=26.0,
                     temperature=0.2,
                 )
             else:
@@ -284,14 +332,19 @@ def _translate_batch(
             raise
         except Exception as exc:
             last_err = exc
-            delay_steps = int((1.5 * (attempt + 1)) * 5)
-            for _ in range(delay_steps):
+            err_s = str(exc)
+            # Jika 429 rate-limit, tunggu sedikit lebih lama; selain itu retry cepat
+            wait_sec = 6 if "429" in err_s else (2 * (attempt + 1))
+            if status_cb and attempt < 3:
+                reason = "limit 429" if "429" in err_s else ("timeout" if "timed out" in err_s.lower() else "gangguan server")
+                status_cb(f"{active_model} mengalami {reason}, mencoba ulang ({attempt + 2}/4) dalam {wait_sec} dtk...")
+            for _ in range(wait_sec * 5):
                 if cancel_check and cancel_check():
                     raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
                 time.sleep(0.2)
 
     assert last_err is not None
-    raise RuntimeError(f"Gagal menerjemahkan batch ({active_model}): {_format_friendly_api_error(last_err, active_model)}")
+    raise RuntimeError(f"Gagal menerjemahkan batch ({chosen_model}): {_format_friendly_api_error(last_err, chosen_model)}")
 
 
 def translate_document(
@@ -301,12 +354,15 @@ def translate_document(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> None:
-    """Menerjemahkan seluruh blok teks prosa & caption per halaman menggunakan provider aktif."""
+    """Menerjemahkan seluruh blok teks prosa & caption per halaman dengan checkpoint otomatis."""
     prov = (config.provider or "gemini").strip().lower()
     active_key = api_key.strip()
     active_model = config.openrouter_model if prov == "openrouter" else config.model_name
-    gemini_client = _make_gemini_client(active_key, timeout_ms=55000) if prov != "openrouter" else None
+    gemini_client = _make_gemini_client(active_key, timeout_ms=45000) if prov != "openrouter" else None
     sys_instruction = _build_system_instruction(config)
+
+    ckpt_path = _checkpoint_path_for(analysis.source_path, prov)
+    ckpt_cache = _load_checkpoint(ckpt_path)
 
     total_pages = len(analysis.pages)
     prev_tail = ""
@@ -314,11 +370,8 @@ def translate_document(
     for p_idx, page_data in enumerate(analysis.pages, start=1):
         if cancel_check and cancel_check():
             raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
-        if progress_cb:
-            progress_cb(p_idx - 1, total_pages, f"Menerjemahkan halaman {p_idx} dari {total_pages}...")
 
         translatable: List[TextBlockItem] = []
-
         for blk in page_data.blocks:
             if blk.skip_translation:
                 continue
@@ -326,27 +379,52 @@ def translate_document(
             if quick is not None:
                 blk.translated_text = quick
                 continue
+            if blk.block_id in ckpt_cache and ckpt_cache[blk.block_id].strip():
+                blk.translated_text = ckpt_cache[blk.block_id]
+                continue
             translatable.append(blk)
 
-        chunk_size = 16 if prov == "openrouter" else 18
-        for i in range(0, len(translatable), chunk_size):
-            chunk = translatable[i : i + chunk_size]
-            result_map = _translate_batch(
-                provider=prov,
-                api_key=active_key,
-                model_name=active_model,
-                sys_instruction=sys_instruction,
-                blocks=chunk,
-                prev_tail_context=prev_tail,
-                gemini_client=gemini_client,
-                cancel_check=cancel_check,
-            )
-            for blk in chunk:
-                blk.translated_text = result_map.get(blk.block_id, blk.original_text)
+        if not translatable:
+            if progress_cb:
+                progress_cb(p_idx, total_pages, f"Halaman {p_idx}/{total_pages} dimuat dari checkpoint...")
+        else:
+            chunk_size = 28 if prov == "openrouter" else 18
+            total_chunks = max(1, (len(translatable) + chunk_size - 1) // chunk_size)
+            for c_idx, i in enumerate(range(0, len(translatable), chunk_size), start=1):
+                chunk = translatable[i : i + chunk_size]
+                if progress_cb:
+                    progress_cb(
+                        p_idx - 1,
+                        total_pages,
+                        f"Menerjemahkan hal {p_idx}/{total_pages} (bagian {c_idx}/{total_chunks}) via {active_model}...",
+                    )
+                result_map = _translate_batch(
+                    provider=prov,
+                    api_key=active_key,
+                    model_name=active_model,
+                    sys_instruction=sys_instruction,
+                    blocks=chunk,
+                    prev_tail_context=prev_tail,
+                    gemini_client=gemini_client,
+                    status_cb=lambda msg: progress_cb(p_idx - 1, total_pages, msg) if progress_cb else None,
+                    cancel_check=cancel_check,
+                )
+                for blk in chunk:
+                    tr = result_map.get(blk.block_id, blk.original_text)
+                    blk.translated_text = tr
+                    ckpt_cache[blk.block_id] = tr
+                _save_checkpoint(ckpt_path, ckpt_cache)
 
         body_blocks = [b for b in page_data.blocks if b.role == "body" and not b.skip_translation]
         if body_blocks:
             prev_tail = body_blocks[-1].original_text
+
+    # Hapus checkpoint setelah seluruh dokumen selesai sukses
+    try:
+        if ckpt_path.exists():
+            ckpt_path.unlink()
+    except Exception:
+        pass
 
     if progress_cb:
         progress_cb(total_pages, total_pages, "Penerjemahan teks selesai.")

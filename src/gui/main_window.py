@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import pymupdf as fitz
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -195,15 +195,18 @@ class OneClickConvertWorker(QThread):
                 self.cancelled_sig.emit()
                 return
 
-            self.progress_sig.emit(10, "Menganalisis layout, tipografi, gambar, tabel & persamaan...")
+            self.progress_sig.emit(4, "Memulai ekstraksi layout PDF...")
             analysis = extract_document_layout(
                 self.source_pdf,
                 keep_references_original=True,
+                progress_cb=lambda cur, tot, msg: self.progress_sig.emit(
+                    4 + int((cur / max(1, tot)) * 12), msg
+                ),
             )
 
-            def on_trans_progress(cur: int, tot: int, _msg: str) -> None:
-                pct = 15 + int((cur / max(1, tot)) * 70)
-                self.progress_sig.emit(pct, f"Menerjemahkan halaman {min(cur + 1, tot)} dari {tot}...")
+            def on_trans_progress(cur: int, tot: int, msg: str) -> None:
+                pct = 16 + int((cur / max(1, tot)) * 72)
+                self.progress_sig.emit(pct, msg)
 
             translate_document(
                 api_key=api_key,
@@ -426,6 +429,11 @@ class MainWindow(QMainWindow):
         self.source_pdf_path: str = ""
         self.result_temp_pdf: str = ""
         self._worker: Optional[OneClickConvertWorker] = None
+        self._base_status_msg: str = ""
+        self._elapsed_sec: int = 0
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._tick_elapsed)
 
         self.setWindowTitle("Terjemahkan Jurnal PDF")
         self.resize(740, 500)
@@ -664,8 +672,11 @@ class MainWindow(QMainWindow):
         self.settings_btn.setEnabled(False)
         self.progress_bar.setValue(4)
         self.progress_bar.show()
-        self.progress_lbl.setText("Memulai konversi...")
+        self._base_status_msg = "Memulai konversi..."
+        self._elapsed_sec = 0
+        self.progress_lbl.setText(f"{self._base_status_msg} [00:00]")
         self.progress_lbl.show()
+        self._elapsed_timer.start()
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.show()
 
@@ -684,20 +695,30 @@ class MainWindow(QMainWindow):
             self._worker.request_cancel()
             self._worker.requestInterruption()
 
+    def _tick_elapsed(self) -> None:
+        self._elapsed_sec += 1
+        mm, ss = divmod(self._elapsed_sec, 60)
+        self.progress_lbl.setText(f"{self._base_status_msg} [{mm:02d}:{ss:02d}]")
+
     def _on_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(pct)
-        self.progress_lbl.setText(msg)
+        self._base_status_msg = msg
+        mm, ss = divmod(self._elapsed_sec, 60)
+        self.progress_lbl.setText(f"{msg} [{mm:02d}:{ss:02d}]")
 
     def _on_finished(self, temp_out_path: str) -> None:
+        self._elapsed_timer.stop()
         self.result_temp_pdf = temp_out_path
         self.settings_btn.setEnabled(True)
         self.done_sub_lbl.setText(f"{Path(self.source_pdf_path).stem}_ID.pdf")
         self.stack.setCurrentIndex(2)
 
     def _on_cancelled(self) -> None:
+        self._elapsed_timer.stop()
         self._show_ready_state()
 
     def _on_error(self, err: str) -> None:
+        self._elapsed_timer.stop()
         self._show_ready_state()
         QMessageBox.critical(self, "Gagal Memproses", err)
 

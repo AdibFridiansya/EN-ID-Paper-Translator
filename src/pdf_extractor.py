@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from statistics import median
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pymupdf as fitz  # PyMuPDF
 
@@ -249,9 +249,11 @@ def _extract_filled_boxes(page: fitz.Page) -> List[Tuple[BBox, RGBTuple]]:
     return boxes
 
 
-def _detect_table_bboxes(page: fitz.Page) -> List[BBox]:
-    """Mendeteksi area tabel (termasuk tabel bergaris maupun tabel akademik 3-garis IEEE)."""
+def _detect_table_bboxes(page: fitz.Page, drawing_count: int) -> List[BBox]:
+    """Mendeteksi area tabel secara cepat (menghindari perlambatan pada halaman plot vektor super padat)."""
     table_rects: List[BBox] = []
+    if drawing_count > 1200:
+        return table_rects
     try:
         finder = page.find_tables()
         if finder and getattr(finder, "tables", None):
@@ -264,8 +266,8 @@ def _detect_table_bboxes(page: fitz.Page) -> List[BBox]:
     return table_rects
 
 
-def _detect_visual_clusters(page: fitz.Page) -> List[BBox]:
-    """Mengembalikan daftar bounding box gambar raster & cluster grafik vektor (untuk dilindungi 100%)."""
+def _detect_visual_clusters(page: fitz.Page, drawings: list) -> List[BBox]:
+    """Mengembalikan daftar bounding box gambar raster & cluster grafik vektor secara cepat."""
     candidates: List[BBox] = []
 
     try:
@@ -280,18 +282,29 @@ def _detect_visual_clusters(page: fitz.Page) -> List[BBox]:
     except Exception:
         pass
 
-    try:
-        clusters = page.cluster_drawings(x_tolerance=12, y_tolerance=12)
-        for c in clusters:
-            r: BBox = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
+    # Jika jumlah vektor wajar (< 700), gunakan cluster_drawings() presisi; jika padat, gabung cepat berdasar kedekatan
+    if len(drawings) <= 700:
+        try:
+            clusters = page.cluster_drawings(x_tolerance=12, y_tolerance=12)
+            for c in clusters:
+                r: BBox = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
+                w, h = r[2] - r[0], r[3] - r[1]
+                if w < 55 or h < 50:
+                    continue
+                if h < 45 and r[1] < 80:
+                    continue
+                candidates.append(r)
+        except Exception:
+            pass
+    else:
+        for d in drawings:
+            rect = d.get("rect")
+            if not rect:
+                continue
+            r = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
             w, h = r[2] - r[0], r[3] - r[1]
-            if w < 55 or h < 50:
-                continue
-            if h < 45 and r[1] < 80:
-                continue
-            candidates.append(r)
-    except Exception:
-        pass
+            if w >= 55 and h >= 50:
+                candidates.append(r)
 
     merged: List[BBox] = []
     for rect in candidates:
@@ -369,23 +382,34 @@ def _assign_reading_order(blocks: List[TextBlockItem], page_width: float, page_h
     return sorted(blocks, key=sort_key), num_cols
 
 
-def extract_document_layout(pdf_path: str, keep_references_original: bool = True) -> DocumentAnalysis:
+def extract_document_layout(
+    pdf_path: str,
+    keep_references_original: bool = True,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> DocumentAnalysis:
     """Mengekstrak layout, metrik tipografi, serta area Gambar/Tabel/Persamaan yang dilindungi."""
     pages_data: List[PageLayoutData] = []
     in_references = False
 
     with fitz.open(pdf_path) as doc:
-        if len(doc) == 0:
+        total_pages = len(doc)
+        if total_pages == 0:
             raise ValueError("File PDF tidak memiliki halaman.")
 
-        for page_idx in range(len(doc)):
+        for page_idx in range(total_pages):
             page = doc[page_idx]
             p_num = page_idx + 1
+            if progress_cb:
+                progress_cb(p_num, total_pages, f"Menganalisis layout halaman {p_num}/{total_pages}...")
             pw, ph = float(page.rect.width), float(page.rect.height)
 
+            try:
+                drawings = page.get_drawings()
+            except Exception:
+                drawings = []
             filled_boxes = _extract_filled_boxes(page)
-            table_rects = _detect_table_bboxes(page)
-            visual_clusters = _detect_visual_clusters(page)
+            table_rects = _detect_table_bboxes(page, len(drawings))
+            visual_clusters = _detect_visual_clusters(page, drawings)
 
             protected_regions: List[ProtectedRegion] = []
             for t_idx, tr in enumerate(table_rects, start=1):
