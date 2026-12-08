@@ -21,9 +21,12 @@ APP_NAME = "JurnalTrans ID"
 APP_VERSION = "1.0.0"
 CONFIG_FILE = get_app_dir() / "config.json"
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 
 AVAILABLE_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash",

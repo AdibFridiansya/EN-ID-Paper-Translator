@@ -26,14 +26,6 @@ def _make_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
     )
 
 
-FALLBACK_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.8-flash",
-]
-
-
 def _parse_json_safe(raw: str) -> Dict[str, Any]:
     """Mem-parsing JSON secara defensif (menghapus markdown fence & memperbaiki backslash LaTeX tak ter-escape)."""
     text = (raw or "").strip()
@@ -67,10 +59,6 @@ def _parse_json_safe(raw: str) -> Dict[str, Any]:
         if res is not None:
             return res
     return {}
-
-
-def _should_fallback(err_str: str) -> bool:
-    return any(code in err_str for code in ("404", "503", "504", "DEADLINE_EXCEEDED", "UNAVAILABLE", "NOT_FOUND"))
 
 
 def _build_system_instruction(config: AppConfig) -> str:
@@ -124,7 +112,7 @@ def _format_friendly_api_error(exc: Exception, model_name: str) -> str:
 
 
 def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
-    """Menguji API Key dan model Gemini; otomatis mengecek model cadangan aktif jika model pilihan sedang sibuk."""
+    """Menguji API Key dan model Gemini yang dipilih pengguna."""
     if not api_key.strip():
         return False, "API Key belum diisi."
     chosen = model_name.strip() or DEFAULT_MODEL
@@ -137,19 +125,7 @@ def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
         _ = (resp.text or "").strip()
         return True, f"Terhubung ke {chosen}."
     except Exception as exc:
-        friendly = _format_friendly_api_error(exc, chosen)
-        # Jika error bukan karena API key invalid, cek apakah model stabil (gemini-3.5-flash-lite) aktif
-        if chosen != DEFAULT_MODEL and not any(k in str(exc) for k in ("401", "403", "API_KEY_INVALID")):
-            try:
-                client = _make_client(api_key, timeout_ms=12000)
-                client.models.generate_content(model=DEFAULT_MODEL, contents="OK")
-                return (
-                    True,
-                    f"API Key valid! Namun {friendly} Disarankan beralih ke {DEFAULT_MODEL}.",
-                )
-            except Exception:
-                pass
-        return False, friendly
+        return False, _format_friendly_api_error(exc, chosen)
 
 
 def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
@@ -191,16 +167,11 @@ def _translate_batch(
     )
 
     last_err: Optional[Exception] = None
-    # Susun urutan model: model pilihan user terlebih dahulu, lalu model fallback aktif lainnya
-    model_chain: List[str] = []
-    for m in [model_name or DEFAULT_MODEL] + FALLBACK_MODELS:
-        if m and m not in model_chain:
-            model_chain.append(m)
+    active_model = model_name.strip() or DEFAULT_MODEL
 
-    for attempt in range(max(4, len(model_chain))):
+    for attempt in range(4):
         if cancel_check and cancel_check():
             raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
-        active_model = model_chain[min(attempt, len(model_chain) - 1)]
         try:
             resp = client.models.generate_content(
                 model=active_model,
@@ -227,13 +198,13 @@ def _translate_batch(
             raise
         except Exception as exc:
             last_err = exc
-            delay_steps = int((1.2 * (attempt + 1)) * 5)
+            delay_steps = int((1.5 * (attempt + 1)) * 5)
             for _ in range(delay_steps):
                 if cancel_check and cancel_check():
                     raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
                 time.sleep(0.2)
 
-    raise RuntimeError(f"Gagal menerjemahkan batch melalui Gemini API: {last_err}")
+    raise RuntimeError(f"Gagal menerjemahkan batch ({active_model}): {_format_friendly_api_error(last_err, active_model)}")
 
 
 def translate_document(
