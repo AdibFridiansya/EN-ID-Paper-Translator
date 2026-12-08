@@ -300,7 +300,9 @@ class SettingsDialog(QDialog):
     def _on_test_done(self, ok: bool, msg: str) -> None:
         self.test_btn.setEnabled(True)
         self.test_lbl.setStyleSheet("font-size:12px;color:#4ade80;" if ok else "font-size:12px;color:#f87171;")
-        self.test_lbl.setText("Terhubung!" if ok else msg[:110])
+        self.test_lbl.setText(msg)
+        if ok and f"beralih ke {DEFAULT_MODEL}" in msg:
+            self.model_combo.setCurrentText(DEFAULT_MODEL)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._test_worker and self._test_worker.isRunning():

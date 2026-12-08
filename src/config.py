@@ -25,9 +25,9 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 AVAILABLE_MODELS = [
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
-    "gemini-4-hydrogen",
 ]
 
 DEFAULT_KEEP_ENGLISH_TERMS: List[str] = [

@@ -108,20 +108,48 @@ ATURAN WAJIB PENERJEMAHAN:
 6. Kembalikan HANYA JSON valid sesuai skema yang diminta. Di dalam string JSON, semua backslash LaTeX WAJIB di-escape ganda (contoh: `\\Phi`, `\\Delta`, `\\alpha`, `\\theta`)."""
 
 
+def _format_friendly_api_error(exc: Exception, model_name: str) -> str:
+    err = str(exc)
+    if "401" in err or "403" in err or "API_KEY_INVALID" in err or "PERMISSION_DENIED" in err:
+        return "API Key tidak valid atau belum memiliki izin."
+    if "404" in err or "NOT_FOUND" in err:
+        return f"Model {model_name} sudah tidak tersedia (404)."
+    if "429" in err or "RESOURCE_EXHAUSTED" in err:
+        return f"Kuota model {model_name} habis/terbatas (429)."
+    if "503" in err or "UNAVAILABLE" in err:
+        return f"Server model {model_name} sedang penuh/sibuk (503)."
+    if "504" in err or "DEADLINE_EXCEEDED" in err or "timed out" in err.lower():
+        return f"Model {model_name} terlalu lambat merespons / timeout (504)."
+    return f"Gagal terhubung ({err[:100]})."
+
+
 def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
-    """Menguji apakah API Key dan model Gemini aktif dengan batas waktu 15 detik."""
+    """Menguji API Key dan model Gemini; otomatis mengecek model cadangan aktif jika model pilihan sedang sibuk."""
     if not api_key.strip():
         return False, "API Key belum diisi."
+    chosen = model_name.strip() or DEFAULT_MODEL
     try:
         client = _make_client(api_key, timeout_ms=15000)
         resp = client.models.generate_content(
-            model=model_name or DEFAULT_MODEL,
+            model=chosen,
             contents="Reply with exact word: OK",
         )
-        txt = (resp.text or "").strip()
-        return True, f"Terhubung ke {model_name}. Respon: {txt[:40]}"
+        _ = (resp.text or "").strip()
+        return True, f"Terhubung ke {chosen}."
     except Exception as exc:
-        return False, f"Gagal terhubung: {exc}"
+        friendly = _format_friendly_api_error(exc, chosen)
+        # Jika error bukan karena API key invalid, cek apakah model stabil (gemini-3.5-flash-lite) aktif
+        if chosen != DEFAULT_MODEL and not any(k in str(exc) for k in ("401", "403", "API_KEY_INVALID")):
+            try:
+                client = _make_client(api_key, timeout_ms=12000)
+                client.models.generate_content(model=DEFAULT_MODEL, contents="OK")
+                return (
+                    True,
+                    f"API Key valid! Namun {friendly} Disarankan beralih ke {DEFAULT_MODEL}.",
+                )
+            except Exception:
+                pass
+        return False, friendly
 
 
 def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
