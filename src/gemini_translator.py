@@ -1,4 +1,4 @@
-"""Mesin penerjemah konteks-sadar berbasis Google Gemini API (Hybrid Teknis, Inline LaTeX, & Layout Length Matching)."""
+"""Mesin penerjemah konteks-sadar multi-provider: Google Gemini API & OpenRouter."""
 
 from __future__ import annotations
 
@@ -7,18 +7,21 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import requests
 from google import genai
 from google.genai import types
 
-from .config import AppConfig, DEFAULT_MODEL, DEFAULT_SECTION_MAP
+from .config import AppConfig, DEFAULT_MODEL, DEFAULT_OPENROUTER_MODEL, DEFAULT_SECTION_MAP
 from .models import DocumentAnalysis, TextBlockItem
+
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
 class ConversionCancelled(Exception):
     """Dilemparkan ketika pengguna membatalkan proses konversi."""
 
 
-def _make_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
+def _make_gemini_client(api_key: str, timeout_ms: int = 50000) -> genai.Client:
     """Membuat Gemini Client dengan HTTP timeout eksplisit agar tidak pernah hang."""
     return genai.Client(
         api_key=api_key.strip(),
@@ -40,7 +43,6 @@ def _parse_json_safe(raw: str) -> Dict[str, Any]:
             parsed = json.loads(s)
             return parsed if isinstance(parsed, dict) else None
         except json.JSONDecodeError:
-            # Perbaiki backslash LaTeX tunggal seperti \Phi, \Delta, \alpha, \sigma yang bukan escape JSON valid
             repaired = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r"\\\\", s)
             try:
                 parsed = json.loads(repaired)
@@ -59,6 +61,65 @@ def _parse_json_safe(raw: str) -> Dict[str, Any]:
         if res is not None:
             return res
     return {}
+
+
+def _format_friendly_api_error(exc: Exception, model_name: str) -> str:
+    err = str(exc)
+    if "401" in err or "403" in err or "API_KEY_INVALID" in err or "PERMISSION_DENIED" in err:
+        return "API Key tidak valid atau belum memiliki izin."
+    if "402" in err:
+        return f"Saldo/kredit untuk model {model_name} tidak mencukupi (402). Pilih model :free."
+    if "404" in err or "NOT_FOUND" in err:
+        return f"Model {model_name} tidak ditemukan / sudah tidak tersedia (404)."
+    if "429" in err or "RESOURCE_EXHAUSTED" in err:
+        return f"Kuota/rate limit model {model_name} tercapai (429)."
+    if "502" in err or "503" in err or "UNAVAILABLE" in err:
+        return f"Server model {model_name} sedang penuh/sibuk (503)."
+    if "504" in err or "DEADLINE_EXCEEDED" in err or "timed out" in err.lower():
+        return f"Model {model_name} terlalu lambat merespons / timeout (504)."
+    return f"Gagal terhubung ({err[:110]})."
+
+
+def _call_openrouter_chat(
+    api_key: str,
+    model_name: str,
+    messages: List[Dict[str, str]],
+    timeout_s: int = 55,
+    temperature: float = 0.2,
+    max_tokens: Optional[int] = None,
+) -> str:
+    """Memanggil endpoint OpenAI-compatible OpenRouter dengan error handling bersih."""
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/AdibFridiansya/EN-ID-Paper-Translator",
+        "X-Title": "EN-ID Paper Translator",
+    }
+    payload: Dict[str, Any] = {
+        "model": model_name.strip() or DEFAULT_OPENROUTER_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+
+    resp = requests.post(OPENROUTER_CHAT_URL, headers=headers, json=payload, timeout=timeout_s)
+    if resp.status_code >= 400:
+        try:
+            err_msg = resp.json().get("error", {}).get("message", resp.text)
+        except Exception:
+            err_msg = resp.text
+        raise RuntimeError(f"{resp.status_code} {err_msg}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("Respon OpenRouter tidak berisi choices.")
+    content = choices[0].get("message", {}).get("content", "")
+    if isinstance(content, list):
+        # Beberapa model mengembalikan array blok konten
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return str(content or "").strip()
 
 
 def _build_system_instruction(config: AppConfig) -> str:
@@ -93,39 +154,46 @@ ATURAN WAJIB PENERJEMAHAN:
    - Jika `has_run_in_prefix` bernilai true, pertahankan format "Subjudul:" di awal paragraf hasil terjemahan.
    - Jangan menerjemahkan nama produk, satelit, chipset, institusi, email, atau gelar akademik (B.S., M.S., Ph.D., Senior Engineer).
    - Jika kalimat terpotong di akhir blok sebelumnya dan berlanjut di blok berikutnya, selaraskan terjemahannya agar mengalir menyambung antar-kolom/halaman.
-6. Kembalikan HANYA JSON valid sesuai skema yang diminta. Di dalam string JSON, semua backslash LaTeX WAJIB di-escape ganda (contoh: `\\Phi`, `\\Delta`, `\\alpha`, `\\theta`)."""
+6. Kembalikan HANYA JSON valid sesuai skema yang diminta (tanpa teks pembuka/penutup di luar JSON). Di dalam string JSON, semua backslash LaTeX WAJIB di-escape ganda (contoh: `\\\\Phi`, `\\\\Delta`, `\\\\alpha`, `\\\\theta`)."""
 
 
-def _format_friendly_api_error(exc: Exception, model_name: str) -> str:
-    err = str(exc)
-    if "401" in err or "403" in err or "API_KEY_INVALID" in err or "PERMISSION_DENIED" in err:
-        return "API Key tidak valid atau belum memiliki izin."
-    if "404" in err or "NOT_FOUND" in err:
-        return f"Model {model_name} sudah tidak tersedia (404)."
-    if "429" in err or "RESOURCE_EXHAUSTED" in err:
-        return f"Kuota model {model_name} habis/terbatas (429)."
-    if "503" in err or "UNAVAILABLE" in err:
-        return f"Server model {model_name} sedang penuh/sibuk (503)."
-    if "504" in err or "DEADLINE_EXCEEDED" in err or "timed out" in err.lower():
-        return f"Model {model_name} terlalu lambat merespons / timeout (504)."
-    return f"Gagal terhubung ({err[:100]})."
-
-
-def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
-    """Menguji API Key dan model Gemini yang dipilih pengguna."""
+def test_provider_connection(provider: str, api_key: str, model_name: str) -> Tuple[bool, str]:
+    """Menguji API Key dan model untuk provider yang dipilih ('gemini' atau 'openrouter')."""
     if not api_key.strip():
         return False, "API Key belum diisi."
+
+    prov = (provider or "gemini").strip().lower()
+    if prov == "openrouter":
+        chosen = model_name.strip() or DEFAULT_OPENROUTER_MODEL
+        try:
+            _call_openrouter_chat(
+                api_key=api_key,
+                model_name=chosen,
+                messages=[{"role": "user", "content": "Reply with exact word: OK"}],
+                timeout_s=18,
+                temperature=0.0,
+                max_tokens=16,
+            )
+            return True, f"Terhubung ke OpenRouter ({chosen})."
+        except Exception as exc:
+            return False, _format_friendly_api_error(exc, chosen)
+
     chosen = model_name.strip() or DEFAULT_MODEL
     try:
-        client = _make_client(api_key, timeout_ms=15000)
+        client = _make_gemini_client(api_key, timeout_ms=15000)
         resp = client.models.generate_content(
             model=chosen,
             contents="Reply with exact word: OK",
         )
         _ = (resp.text or "").strip()
-        return True, f"Terhubung ke {chosen}."
+        return True, f"Terhubung ke Gemini ({chosen})."
     except Exception as exc:
         return False, _format_friendly_api_error(exc, chosen)
+
+
+def test_gemini_connection(api_key: str, model_name: str) -> Tuple[bool, str]:
+    """Alias kompatibilitas untuk pengujian koneksi Gemini."""
+    return test_provider_connection("gemini", api_key, model_name)
 
 
 def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
@@ -137,11 +205,13 @@ def _apply_quick_rule_override(block: TextBlockItem) -> Optional[str]:
 
 
 def _translate_batch(
-    client: genai.Client,
+    provider: str,
+    api_key: str,
     model_name: str,
     sys_instruction: str,
     blocks: List[TextBlockItem],
     prev_tail_context: str = "",
+    gemini_client: Optional[genai.Client] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, str]:
     payload_items = [
@@ -162,27 +232,43 @@ def _translate_batch(
         f"{prev_tail_context[-400:] if prev_tail_context else '(awal dokumen)'}\n\n"
         f"Terjemahkan daftar blok teks berikut sesuai aturan sistem. Perhatikan `target_chars` pada tiap blok agar panjang hasil mendekati 95%-104% dari `target_chars`, "
         f"dan bungkus variabel persamaan di dalam teks dengan LaTeX `$...$`.\n"
-        f'Kembalikan JSON dengan format persis: {{"translations": [{{"block_id": "...", "text": "..."}}]}}\n\n'
+        f'Kembalikan HANYA JSON valid dengan format persis: {{"translations": [{{"block_id": "...", "text": "..."}}]}}\n\n'
         f"DATA BLOK:\n{json.dumps(payload_items, ensure_ascii=False, indent=2)}"
     )
 
+    prov = (provider or "gemini").strip().lower()
+    active_model = model_name.strip() or (DEFAULT_OPENROUTER_MODEL if prov == "openrouter" else DEFAULT_MODEL)
     last_err: Optional[Exception] = None
-    active_model = model_name.strip() or DEFAULT_MODEL
 
     for attempt in range(4):
         if cancel_check and cancel_check():
             raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
         try:
-            resp = client.models.generate_content(
-                model=active_model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_instruction,
-                    response_mime_type="application/json",
+            if prov == "openrouter":
+                raw_text = _call_openrouter_chat(
+                    api_key=api_key,
+                    model_name=active_model,
+                    messages=[
+                        {"role": "system", "content": sys_instruction},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    timeout_s=60,
                     temperature=0.2,
-                ),
-            )
-            parsed = _parse_json_safe(resp.text or "{}")
+                )
+            else:
+                assert gemini_client is not None
+                resp = gemini_client.models.generate_content(
+                    model=active_model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=sys_instruction,
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                raw_text = resp.text or "{}"
+
+            parsed = _parse_json_safe(raw_text)
             out: Dict[str, str] = {}
             for item in parsed.get("translations", []):
                 if not isinstance(item, dict):
@@ -193,7 +279,7 @@ def _translate_batch(
                     out[bid] = txt
             if out or not blocks:
                 return out
-            raise ValueError("Respon JSON Gemini kosong.")
+            raise ValueError(f"Respon JSON {prov} kosong.")
         except ConversionCancelled:
             raise
         except Exception as exc:
@@ -204,6 +290,7 @@ def _translate_batch(
                     raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
                 time.sleep(0.2)
 
+    assert last_err is not None
     raise RuntimeError(f"Gagal menerjemahkan batch ({active_model}): {_format_friendly_api_error(last_err, active_model)}")
 
 
@@ -214,8 +301,11 @@ def translate_document(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> None:
-    """Menerjemahkan seluruh blok teks prosa & caption per halaman (Gambar/Tabel/Persamaan tetap asli)."""
-    client = _make_client(api_key, timeout_ms=50000)
+    """Menerjemahkan seluruh blok teks prosa & caption per halaman menggunakan provider aktif."""
+    prov = (config.provider or "gemini").strip().lower()
+    active_key = api_key.strip()
+    active_model = config.openrouter_model if prov == "openrouter" else config.model_name
+    gemini_client = _make_gemini_client(active_key, timeout_ms=55000) if prov != "openrouter" else None
     sys_instruction = _build_system_instruction(config)
 
     total_pages = len(analysis.pages)
@@ -238,15 +328,17 @@ def translate_document(
                 continue
             translatable.append(blk)
 
-        chunk_size = 18
+        chunk_size = 16 if prov == "openrouter" else 18
         for i in range(0, len(translatable), chunk_size):
             chunk = translatable[i : i + chunk_size]
             result_map = _translate_batch(
-                client=client,
-                model_name=config.model_name,
+                provider=prov,
+                api_key=active_key,
+                model_name=active_model,
                 sys_instruction=sys_instruction,
                 blocks=chunk,
                 prev_tail_context=prev_tail,
+                gemini_client=gemini_client,
                 cancel_check=cancel_check,
             )
             for blk in chunk:

@@ -1,6 +1,6 @@
 # EN-ID Paper Translator
 
-Aplikasi desktop Windows (`.exe`) **Dark Mode** yang simpel (upload → unduh) untuk menerjemahkan jurnal ilmiah PDF berbahasa Inggris ke Bahasa Indonesia menggunakan **Google Gemini API**.
+Aplikasi desktop Windows (`.exe`) **Dark Mode** yang simpel (upload → unduh) untuk menerjemahkan jurnal ilmiah PDF berbahasa Inggris ke Bahasa Indonesia menggunakan **Google Gemini API** atau **OpenRouter** (termasuk model `:free`).
 
 ## Fitur Utama
 - **Pertahankan Layout & Tipografi Asli**: Mendeteksi kolom, jenis & ukuran font, *bold/italic/small-caps*, *run-in heading*, perataan (*justify/center/left*), indentasi paragraf, serta jarak antarbaris sesuai template paper aslinya.

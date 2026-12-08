@@ -29,10 +29,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import AVAILABLE_MODELS, AppConfig, DEFAULT_MODEL
+from ..config import (
+    AVAILABLE_MODELS,
+    AppConfig,
+    DEFAULT_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+    OPENROUTER_FREE_MODELS,
+)
 from ..gemini_translator import (
     ConversionCancelled,
-    test_gemini_connection,
+    test_provider_connection,
     translate_document,
 )
 from ..pdf_extractor import extract_document_layout
@@ -149,13 +155,14 @@ QMessageBox QPushButton:hover {
 class ApiTestWorker(QThread):
     finished_sig = Signal(bool, str)
 
-    def __init__(self, api_key: str, model_name: str) -> None:
+    def __init__(self, provider: str, api_key: str, model_name: str) -> None:
         super().__init__()
+        self.provider = provider
         self.api_key = api_key
         self.model_name = model_name
 
     def run(self) -> None:
-        ok, msg = test_gemini_connection(self.api_key, self.model_name)
+        ok, msg = test_provider_connection(self.provider, self.api_key, self.model_name)
         self.finished_sig.emit(ok, msg)
 
 
@@ -179,9 +186,10 @@ class OneClickConvertWorker(QThread):
 
     def run(self) -> None:
         try:
-            api_key = self.config.gemini_api_key.strip()
+            api_key = self.config.active_api_key().strip()
             if not api_key:
-                raise ValueError("API Key belum diatur. Klik tombol API Key di pojok kanan atas.")
+                prov_name = "OpenRouter" if self.config.provider == "openrouter" else "Gemini"
+                raise ValueError(f"API Key {prov_name} belum diatur. Klik tombol API Key di pojok kanan atas.")
 
             if self._is_cancelled():
                 self.cancelled_sig.emit()
@@ -237,25 +245,42 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self._test_worker: Optional[ApiTestWorker] = None
+        self._draft_keys: Dict[str, str] = {
+            "gemini": config.gemini_api_key,
+            "openrouter": config.openrouter_api_key,
+        }
+        self._draft_models: Dict[str, str] = {
+            "gemini": config.model_name or DEFAULT_MODEL,
+            "openrouter": config.openrouter_model or DEFAULT_OPENROUTER_MODEL,
+        }
+        self._current_prov = "openrouter" if config.provider == "openrouter" else "gemini"
+
         self.setWindowTitle("API Key")
-        self.setFixedWidth(450)
+        self.setFixedWidth(470)
         self.setStyleSheet(DARK_STYLESHEET)
 
         lay = QVBoxLayout(self)
-        lay.setSpacing(12)
+        lay.setSpacing(11)
         lay.setContentsMargins(20, 20, 20, 20)
 
-        lay.addWidget(QLabel("<b>Gemini API Key</b>"))
-        self.key_input = QLineEdit(config.gemini_api_key)
-        self.key_input.setPlaceholderText("Tempel Gemini API Key di sini")
+        lay.addWidget(QLabel("<b>Provider AI</b>"))
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItem("Gemini API", "gemini")
+        self.provider_combo.addItem("OpenRouter (Gratis :free / Multi-Model)", "openrouter")
+        self.provider_combo.setCurrentIndex(1 if self._current_prov == "openrouter" else 0)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        lay.addWidget(self.provider_combo)
+
+        self.key_lbl = QLabel("<b>API Key</b>")
+        lay.addWidget(self.key_lbl)
+        self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.PasswordEchoOnEdit)
         lay.addWidget(self.key_input)
 
-        lay.addWidget(QLabel("<b>Model Gemini</b>"))
+        self.model_lbl = QLabel("<b>Model</b>")
+        lay.addWidget(self.model_lbl)
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
-        self.model_combo.addItems(AVAILABLE_MODELS)
-        self.model_combo.setCurrentText(config.model_name or DEFAULT_MODEL)
         lay.addWidget(self.model_combo)
 
         test_row = QHBoxLayout()
@@ -282,16 +307,49 @@ class SettingsDialog(QDialog):
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
 
+        self._load_provider_fields(self._current_prov)
+
+    def _save_current_draft(self) -> None:
+        self._draft_keys[self._current_prov] = self.key_input.text().strip()
+        self._draft_models[self._current_prov] = self.model_combo.currentText().strip()
+
+    def _load_provider_fields(self, prov: str) -> None:
+        self._current_prov = prov
+        self.model_combo.clear()
+        if prov == "openrouter":
+            self.key_lbl.setText("<b>OpenRouter API Key</b>")
+            self.key_input.setPlaceholderText("Tempel OpenRouter API Key (sk-or-v1-...) di sini")
+            self.model_lbl.setText("<b>Model OpenRouter (bisa pilih atau ketik manual)</b>")
+            self.model_combo.addItems(OPENROUTER_FREE_MODELS)
+            self.model_combo.setCurrentText(self._draft_models["openrouter"] or DEFAULT_OPENROUTER_MODEL)
+        else:
+            self.key_lbl.setText("<b>Gemini API Key</b>")
+            self.key_input.setPlaceholderText("Tempel Gemini API Key di sini")
+            self.model_lbl.setText("<b>Model Gemini (bisa pilih atau ketik manual)</b>")
+            self.model_combo.addItems(AVAILABLE_MODELS)
+            self.model_combo.setCurrentText(self._draft_models["gemini"] or DEFAULT_MODEL)
+        self.key_input.setText(self._draft_keys[prov])
+        self.test_lbl.setText("")
+
+    def _on_provider_changed(self) -> None:
+        self._save_current_draft()
+        new_prov = self.provider_combo.currentData()
+        if new_prov in ("gemini", "openrouter") and new_prov != self._current_prov:
+            self._load_provider_fields(new_prov)
+
     def _test_conn(self) -> None:
         if self._test_worker and self._test_worker.isRunning():
             return
+        self._save_current_draft()
         self.test_btn.setEnabled(False)
         self.test_lbl.setStyleSheet("font-size:12px;color:#94a3b8;")
         self.test_lbl.setText("Menguji koneksi...")
 
+        default_m = DEFAULT_OPENROUTER_MODEL if self._current_prov == "openrouter" else DEFAULT_MODEL
         worker = ApiTestWorker(
+            self._current_prov,
             self.key_input.text().strip(),
-            self.model_combo.currentText().strip() or DEFAULT_MODEL,
+            self.model_combo.currentText().strip() or default_m,
         )
         worker.finished_sig.connect(self._on_test_done)
         self._test_worker = worker
@@ -309,8 +367,12 @@ class SettingsDialog(QDialog):
         super().closeEvent(event)
 
     def apply_to_config(self) -> None:
-        self.config.gemini_api_key = self.key_input.text().strip()
-        self.config.model_name = self.model_combo.currentText().strip() or DEFAULT_MODEL
+        self._save_current_draft()
+        self.config.provider = self._current_prov
+        self.config.gemini_api_key = self._draft_keys["gemini"]
+        self.config.model_name = self._draft_models["gemini"] or DEFAULT_MODEL
+        self.config.openrouter_api_key = self._draft_keys["openrouter"]
+        self.config.openrouter_model = self._draft_models["openrouter"] or DEFAULT_OPENROUTER_MODEL
         self.config.save()
 
 
@@ -587,13 +649,14 @@ class MainWindow(QMainWindow):
     def _start_convert(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        if not self.config.gemini_api_key.strip():
+        if not self.config.active_api_key().strip():
+            prov_name = "OpenRouter" if self.config.provider == "openrouter" else "Gemini"
             QMessageBox.information(
                 self,
                 "API Key Belum Diisi",
-                "Silakan masukkan Gemini API Key Anda terlebih dahulu.",
+                f"Silakan masukkan API Key {prov_name} Anda terlebih dahulu.",
             )
-            if not self._open_settings() or not self.config.gemini_api_key.strip():
+            if not self._open_settings() or not self.config.active_api_key().strip():
                 return
 
         self.convert_btn.hide()

@@ -21,6 +21,8 @@ APP_NAME = "JurnalTrans ID"
 APP_VERSION = "1.0.0"
 CONFIG_FILE = get_app_dir() / "config.json"
 
+DEFAULT_PROVIDER = "gemini"  # "gemini" | "openrouter"
+
 DEFAULT_MODEL = "gemini-4-hydrogen"
 
 AVAILABLE_MODELS = [
@@ -31,6 +33,17 @@ AVAILABLE_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
+]
+
+DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+
+OPENROUTER_FREE_MODELS = [
+    "openrouter/free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3.5-lightning:free",
 ]
 
 DEFAULT_KEEP_ENGLISH_TERMS: List[str] = [
@@ -112,8 +125,11 @@ DEFAULT_SECTION_MAP = {
 class AppConfig:
     """Menyimpan preferensi pengguna dan aturan terjemahan."""
 
+    provider: str = DEFAULT_PROVIDER
     gemini_api_key: str = ""
-    model_name: str = "gemini-3.5-flash-lite"
+    model_name: str = DEFAULT_MODEL
+    openrouter_api_key: str = ""
+    openrouter_model: str = DEFAULT_OPENROUTER_MODEL
     domain_profile: str = "Teknik, Telekomunikasi & Ilmu Komputer (IEEE Style)"
     keep_english_terms: List[str] = field(default_factory=lambda: list(DEFAULT_KEEP_ENGLISH_TERMS))
     custom_term_mappings: str = (
@@ -130,6 +146,12 @@ class AppConfig:
     keep_references_original: bool = True
     min_font_scale: float = 0.84
     last_output_dir: str = str(get_app_dir() / "output")
+
+    def active_api_key(self) -> str:
+        return self.openrouter_api_key if self.provider == "openrouter" else self.gemini_api_key
+
+    def active_model(self) -> str:
+        return self.openrouter_model if self.provider == "openrouter" else self.model_name
 
     def save(self, path: Union[str, Path] = CONFIG_FILE) -> None:
         p = Path(path)
