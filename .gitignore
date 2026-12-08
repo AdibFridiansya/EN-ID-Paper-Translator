@@ -1,0 +1,19 @@
+# Virtual environment & build artifacts
+.venv/
+build/
+dist/
+*.exe
+*.spec
+
+# Rahasia / API Key lokal (JANGAN di-commit ke GitHub!)
+config.json
+
+# Output & file uji sementara
+output/
+tests/_out/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
