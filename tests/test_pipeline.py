@@ -25,13 +25,12 @@ def test_inline_latex_rendering() -> None:
     rendered_from_json = render_inline_latex_to_html(parsed["translations"][0]["text"])
     assert "Φ" in rendered_from_json and "Δ" in rendered_from_json and "θ" in rendered_from_json
 
-    sample = r"Nilai offset Doppler $\Delta f$ pada sudut $\Phi = 0^\circ$ memenuhi $x_i = \alpha \cdot 2N + 1$ dengan daya $P_{tx}^2$."
+    sample = r"Nilai $\Delta f$, $\kappa$, $\ddot{\delta}$, $\hat{X}_{k/k-1}$, dan $\Phi = 0^\circ$ memenuhi $x_i = \alpha \cdot 2N + 1$ dengan $P_{tx}^2$."
     rendered = render_inline_latex_to_html(sample)
-    assert "$" not in rendered, f"Masih ada simbol $ mentah: {rendered}"
-    assert "\\Delta" not in rendered and "\\Phi" not in rendered and "\\alpha" not in rendered
-    assert "Δ" in rendered and "Φ" in rendered and "α" in rendered and "°" in rendered
+    assert "$" not in rendered and "\\" not in rendered, f"Masih ada simbol $ atau backslash mentah: {rendered}"
+    assert "Δ" in rendered and "Φ" in rendered and "α" in rendered and "κ" in rendered and "δ" in rendered and "°" in rendered
     assert "<sub>" in rendered and "<sup>" in rendered and "<i>" in rendered
-    print("Inline LaTeX HTML & JSON escape repair PASSED!")
+    print("Inline LaTeX HTML (incl. accents & JSON repair) PASSED!")
 
 
 def test_preserve_figures_tables_equations_and_typography() -> None:
@@ -176,8 +175,77 @@ def test_parallel_translation_speed() -> None:
     print(f"Parallel 4-page translation test PASSED in {elapsed:.2f}s (vs 2.40s sequential)!")
 
 
+def test_ieee_2col_regression_bugs() -> None:
+    """Menguji skenario bug dari screenshot: 2-kolom penulis+abstrak, equation di tengah prosa, & axis tick MATLAB."""
+    out_dir = Path(__file__).resolve().parent / "_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    src_pdf = str(out_dir / "sample_ieee_2col_reg.pdf")
+    dst_pdf = str(out_dir / "sample_ieee_2col_reg_ID.pdf")
+
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    # Judul centered
+    p1.insert_textbox(fitz.Rect(50, 35, 545, 98), "Research on Integrity Monitoring For Integrated GNSS/SINS System", fontsize=16, align=fitz.TEXT_ALIGN_CENTER)
+    # 2 kolom penulis berdampingan (HARUS tetap original & tidak menyatu ke Abstract!)
+    p1.insert_textbox(fitz.Rect(60, 105, 275, 160), "Haiying Liu and Gang Zheng\nNanjing University\nnuaalhy@sina.com", fontsize=9.5, align=fitz.TEXT_ALIGN_CENTER)
+    p1.insert_textbox(fitz.Rect(310, 105, 535, 160), "Huinan Wang and Chengtao Feng\nNanjing University\nwhn@nuaa.edu.cn", fontsize=9.5, align=fitz.TEXT_ALIGN_CENTER)
+    # Kolom 1: Abstract + Index Terms + Intro
+    p1.insert_textbox(fitz.Rect(45, 175, 285, 250), "Abstract - This paper presents a Residuals Chi-square Test Method (RCTM) for integrity monitoring.", fontsize=9)
+    p1.insert_textbox(fitz.Rect(45, 255, 285, 275), "Index Terms - Integrity Monitoring, GNSS, SINS.", fontsize=9)
+    # Kolom 2 sejajar Abstract (TIDAK boleh tertimpa!)
+    p1.insert_textbox(fitz.Rect(310, 175, 550, 260), "There are several different levels of integration traditionally classed as loose and tight coupling systems.", fontsize=9.5)
+    # Equation terjepit tepat di antara dua baris prosa di Kolom 1
+    p1.insert_textbox(fitz.Rect(45, 300, 285, 315), "The matrix form of the system error model is given by", fontsize=9.5)
+    p1.insert_textbox(fitz.Rect(45, 318, 285, 336), "X = FX + GW   (2)", fontsize=10, align=fitz.TEXT_ALIGN_CENTER)
+    p1.insert_textbox(fitz.Rect(45, 340, 285, 370), "Where F and G are system dynamic matrix and system noise matrix.", fontsize=9.5)
+    # Plot MATLAB + tick sumbu X + label t(s) + sub-caption (a) + Fig. 6
+    p1.draw_rect(fitz.Rect(320, 320, 540, 420), color=(0, 0, 0), width=1.0)
+    p1.draw_line((330, 410), (530, 340), color=(0, 0, 1), width=1.5)
+    p1.insert_text((322, 432), "0   100   200   300   400   500", fontsize=8.5)
+    p1.insert_text((420, 444), "t(s)", fontsize=8.5)
+    p1.insert_textbox(fitz.Rect(320, 452, 540, 468), "(a) Step error and quickly growing failure", fontsize=8.5, align=fitz.TEXT_ALIGN_CENTER)
+    p1.insert_textbox(fitz.Rect(320, 470, 540, 486), "Fig. 6 Results of RCTM simulation", fontsize=8.5, align=fitz.TEXT_ALIGN_CENTER)
+
+    doc.save(src_pdf)
+    doc.close()
+
+    cfg = AppConfig()
+    analysis = extract_document_layout(src_pdf, keep_references_original=True)
+    blks = analysis.pages[0].blocks
+
+    # 1. Penulis harus skip_translation & tidak menyatu dengan Abstract
+    author_blks = [b for b in blks if "Haiying Liu" in b.original_text or "Huinan Wang" in b.original_text]
+    assert author_blks and all(b.skip_translation for b in author_blks), "Blok penulis harus dilindungi!"
+    abs_blks = [b for b in blks if "Abstract" in b.original_text]
+    assert abs_blks and (abs_blks[0].bbox[2] - abs_blks[0].bbox[0]) < 270, f"Abstract melintasi gutter 2 kolom: {abs_blks[0].bbox}"
+
+    # 2. Equation (2) harus terpisah & dilindungi
+    eq2 = [b for b in blks if "(2)" in b.original_text and "FX" in b.original_text]
+    assert eq2 and eq2[0].role == "equation_protected" and eq2[0].skip_translation, "Equation (2) gagal dipisahkan dari prosa!"
+
+    # 3. Tick angka sumbu X & t(s) harus dilindungi, sedangkan (a) dan Fig. 6 adalah caption
+    tick_blks = [b for b in blks if "100" in b.original_text and "500" in b.original_text]
+    ts_blks = [b for b in blks if b.original_text.strip() == "t(s)"]
+    assert tick_blks and tick_blks[0].skip_translation, "Tick sumbu X grafik MATLAB tidak dilindungi!"
+    assert ts_blks and ts_blks[0].skip_translation, "Label sumbu t(s) grafik MATLAB tidak dilindungi!"
+    sub_cap = [b for b in blks if "(a)" in b.original_text]
+    assert sub_cap and sub_cap[0].role == "caption" and not sub_cap[0].skip_translation, "Sub-caption (a) harus tetap diterjemahkan!"
+
+    for b in blks:
+        if not b.skip_translation:
+            b.translated_text = b.original_text.replace("Abstract - This paper", "Abstrak - Paper ini").replace("Fig. 6", "Gambar 6")
+    rebuild_translated_pdf(analysis, dst_pdf, cfg)
+    with fitz.open(dst_pdf) as out_doc:
+        txt = " ".join(out_doc[0].get_text().split())
+    assert "Haiying Liu" in txt and "Huinan Wang" in txt
+    assert "X = FX + GW (2)" in txt
+    assert "t(s)" in txt and "Gambar 6" in txt
+    print("IEEE 2-column regression test (Authors + Gutter + Eq(2) + MATLAB Axis) PASSED!")
+
+
 if __name__ == "__main__":
     test_inline_latex_rendering()
     test_instant_cancel()
     test_parallel_translation_speed()
     test_preserve_figures_tables_equations_and_typography()
+    test_ieee_2col_regression_bugs()

@@ -171,9 +171,13 @@ def _build_system_instruction(config: AppConfig) -> str:
     return f"""Anda adalah penerjemah profesional jurnal ilmiah internasional (format IEEE / akademik) dari Bahasa Inggris ke Bahasa Indonesia baku (EYD/KBBI).
 
 ATURAN WAJIB PENERJEMAHAN:
-1. GAYA HYBRID TEKNIS:
+1. GAYA HYBRID TEKNIS & BAHASA AKADEMIS BAKU:
    - Terjemahkan struktur kalimat, kata kerja, kata penghubung, dan narasi umum ke Bahasa Indonesia akademis yang formal, jernih, dan mengalir alami.
-   - PERTAHANKAN istilah teknis domain ({config.domain_profile}) dalam Bahasa Inggris ASLI tanpa diterjemahkan jika memang lebih tepat/lazim dalam bahasa Inggris:
+   - LARANGAN TERJEMAHAN KAKU/SALAH:
+     * "This paper" WAJIB diterjemahkan "Paper ini" atau "Makalah ini" (JANGAN PERNAH "Kertas ini"!).
+     * JANGAN menerjemahkan istilah teknis secara harfiah yang aneh (mis. jangan ubah "roll, pitch, yaw" menjadi "pergelangan, miring"; jangan ubah "snap method" menjadi "metode cepetan"; jangan ubah "infected" menjadi "terinfeksi" dalam konteks sinyal -> pakai "terpengaruh/terkontaminasi").
+     * JANGAN menyisakan kata umum Inggris seperti "both", "are", "with", "equations" di tengah kalimat Indonesia.
+   - PERTAHANKAN istilah teknis domain ({config.domain_profile}) dalam Bahasa Inggris ASLI (termasuk istilah navigasi/kendali/sinyal seperti: tightly coupled, loosely coupled, Kalman filter, pseudorange, roll, pitch, yaw, step failure, ramp failure, failure tracking, stand-alone, least squares, innovation, residual, a priori, a posteriori, covariance, epoch, threshold, serta daftar berikut):
      {terms_list}
    - Contoh frasa campuran alami:
      * "high-dynamic characteristics of LEO satellites" -> "karakteristik high-dynamic satelit LEO"
@@ -182,7 +186,8 @@ ATURAN WAJIB PENERJEMAHAN:
 2. PEMETAAN ISTILAH KHUSUS PENGGUNA:
 {custom_map}
 3. VARIABEL PERSAMAAN & NOTASI MATEMATIKA (GUNAKAN LATEX INLINE):
-   - Apabila di dalam kalimat prosa terdapat variabel persamaan, indeks, simbol Yunani, atau ekspresi matematika (contoh: x_i, 2N+1, Δt, Φ=0°, α, β, SNR, N_0, P_e, f(t), H_k, ±48 kHz), WAJIB tuliskan variabel/ekspresi persamaan tersebut menggunakan notasi LaTeX inline `$...$` (misal: `$x_i$`, `$2N+1$`, `$\\Delta t$`, `$\\Phi = 0^\\circ$`, `$\\alpha$`, `$P_e$`, `$\\mathbf{{H}}$`).
+   - Apabila di dalam kalimat prosa terdapat variabel persamaan, indeks, simbol Yunani, atau ekspresi matematika (contoh: x_i, 2N+1, Δt, Φ=0°, α, β, P_{{k/k-1}}, K_k, Z_k, r_k), WAJIB tuliskan variabel/ekspresi persamaan tersebut menggunakan notasi LaTeX inline `$...$` (misal: `$x_i$`, `$2N+1$`, `$\\Delta t$`, `$\\Phi = 0^\\circ$`, `$\\alpha$`, `$P_{{k/k-1}}$`, `$K_k$`, `$\\mathbf{{H}}$`).
+   - Jika pada teks sumber PDF lama urutan indeks matematika terbalik akibat ekstraksi PDF (mis. `k K`, `1 / - k kP`, `k Z`, `GNSS ρ`, `m_k -`), perbaiki otomatis berdasarkan konteks ilmiahnya menjadi `$K_k$`, `$P_{{k/k-1}}$`, `$Z_k$`, `$\\rho_{{\\mathrm{{GNSS}}}}$`, `$k-m$`.
    - JANGAN menerjemahkan nama variabel matematika atau mengubah huruf kapital/kecilnya.
    - Untuk satuan biasa tanpa variabel persamaan (mis. 500km, 3.1dBi, 120KHz) atau sitasi ([1], [2]), biarkan apa adanya tanpa perlu dibungkus `$...$`.
 4. PENYELARASAN PANJANG TEKS AGAR SESUAI HALAMAN (ZERO WHITESPACE / NO OVERFLOW):
@@ -316,72 +321,105 @@ def _translate_batch(
     if worker_index > 0:
         time.sleep(min(1.0, 0.25 * (worker_index % 4)))
 
-    last_err: Optional[Exception] = None
-    for attempt in range(4):
-        if cancel_check and cancel_check():
-            raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
-        active_model = or_rotations[attempt] if (prov == "openrouter" and chosen_model == "openrouter/free") else chosen_model
+    out_all: Dict[str, str] = {}
+    remaining = list(blocks)
 
-        try:
-            if prov == "openrouter":
-                raw_text = _run_cancellable_call(
-                    lambda m=active_model: _call_openrouter_chat(
-                        api_key=api_key,
-                        model_name=m,
-                        messages=[
-                            {"role": "system", "content": sys_instruction},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        connect_timeout_s=10.0,
-                        read_timeout_s=28.0,
-                        temperature=0.2,
-                    ),
-                    cancel_check,
-                )
-            else:
-                assert gemini_client is not None
-                resp = _run_cancellable_call(
-                    lambda m=active_model: gemini_client.models.generate_content(
-                        model=m,
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=sys_instruction,
-                            response_mime_type="application/json",
+    for pass_idx in range(2):
+        if not remaining:
+            break
+        pass_payload = [
+            {
+                "block_id": b.block_id,
+                "role": b.role,
+                "target_chars": b.target_chars,
+                "line_count": b.line_count,
+                "is_all_caps": b.primary_style.is_all_caps,
+                "has_run_in_prefix": bool(b.run_in_prefix),
+                "text": b.original_text,
+            }
+            for b in remaining
+        ]
+        pass_prompt = (
+            f"Konteks akhir halaman/kolom sebelumnya (HANYA referensi kesinambungan kalimat, JANGAN dimasukkan ke output):\n"
+            f"{prev_tail_context[-400:] if prev_tail_context else '(awal dokumen)'}\n\n"
+            f"Terjemahkan SEMUA {len(remaining)} blok teks berikut tanpa ada satu pun `block_id` yang terlewat. "
+            f"Perhatikan `target_chars` (95%-104%), dan bungkus variabel persamaan dengan LaTeX `$...$`.\n"
+            f'Kembalikan HANYA JSON valid dengan format persis: {{"translations": [{{"block_id": "...", "text": "..."}}]}}\n\n'
+            f"DATA BLOK:\n{json.dumps(pass_payload, ensure_ascii=False, indent=2)}"
+        )
+
+        last_err: Optional[Exception] = None
+        pass_out: Dict[str, str] = {}
+        for attempt in range(4):
+            if cancel_check and cancel_check():
+                raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+            active_model = or_rotations[attempt] if (prov == "openrouter" and chosen_model == "openrouter/free") else chosen_model
+
+            try:
+                if prov == "openrouter":
+                    raw_text = _run_cancellable_call(
+                        lambda m=active_model, p=pass_prompt: _call_openrouter_chat(
+                            api_key=api_key,
+                            model_name=m,
+                            messages=[
+                                {"role": "system", "content": sys_instruction},
+                                {"role": "user", "content": p},
+                            ],
+                            connect_timeout_s=10.0,
+                            read_timeout_s=28.0,
                             temperature=0.2,
                         ),
-                    ),
-                    cancel_check,
-                )
-                raw_text = resp.text or "{}"
+                        cancel_check,
+                    )
+                else:
+                    assert gemini_client is not None
+                    resp = _run_cancellable_call(
+                        lambda m=active_model, p=pass_prompt: gemini_client.models.generate_content(
+                            model=m,
+                            contents=p,
+                            config=types.GenerateContentConfig(
+                                system_instruction=sys_instruction,
+                                response_mime_type="application/json",
+                                temperature=0.2,
+                            ),
+                        ),
+                        cancel_check,
+                    )
+                    raw_text = resp.text or "{}"
 
-            parsed = _parse_json_safe(raw_text)
-            out: Dict[str, str] = {}
-            for item in parsed.get("translations", []):
-                if not isinstance(item, dict):
-                    continue
-                bid = str(item.get("block_id", "")).strip()
-                txt = str(item.get("text", "")).strip()
-                if bid and txt:
-                    out[bid] = txt
-            if out or not blocks:
-                return out
-            raise ValueError(f"Respon JSON {prov} kosong.")
-        except ConversionCancelled:
-            raise
-        except Exception as exc:
-            last_err = exc
-            err_s = str(exc)
-            wait_sec = 6 if "429" in err_s else (2 * (attempt + 1))
-            if status_cb and attempt < 3:
-                reason = "limit 429" if "429" in err_s else ("timeout" if "timed out" in err_s.lower() else "gangguan server")
-                status_cb(f"{active_model} mengalami {reason}, mencoba ulang ({attempt + 2}/4) dalam {wait_sec} dtk...")
-            for _ in range(wait_sec * 5):
-                if cancel_check and cancel_check():
-                    raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
-                time.sleep(0.2)
+                parsed = _parse_json_safe(raw_text)
+                for item in parsed.get("translations", []):
+                    if not isinstance(item, dict):
+                        continue
+                    bid = str(item.get("block_id", "")).strip()
+                    txt = str(item.get("text", "")).strip()
+                    if bid and txt:
+                        pass_out[bid] = txt
+                if pass_out or not remaining:
+                    break
+                raise ValueError(f"Respon JSON {prov} kosong.")
+            except ConversionCancelled:
+                raise
+            except Exception as exc:
+                last_err = exc
+                err_s = str(exc)
+                wait_sec = 6 if "429" in err_s else (2 * (attempt + 1))
+                if status_cb and attempt < 3:
+                    reason = "limit 429" if "429" in err_s else ("timeout" if "timed out" in err_s.lower() else "gangguan server")
+                    status_cb(f"{active_model} mengalami {reason}, mencoba ulang ({attempt + 2}/4) dalam {wait_sec} dtk...")
+                for _ in range(wait_sec * 5):
+                    if cancel_check and cancel_check():
+                        raise ConversionCancelled("Konversi dibatalkan oleh pengguna.")
+                    time.sleep(0.2)
 
-    assert last_err is not None
-    raise RuntimeError(f"Gagal menerjemahkan batch ({chosen_model}): {_format_friendly_api_error(last_err, chosen_model)}")
+        if not pass_out and pass_idx == 0:
+            assert last_err is not None
+            raise RuntimeError(f"Gagal menerjemahkan batch ({chosen_model}): {_format_friendly_api_error(last_err, chosen_model)}")
+
+        out_all.update(pass_out)
+        remaining = [b for b in remaining if b.block_id not in out_all]
+
+    return out_all
 
 
 def translate_document(
@@ -407,7 +445,7 @@ def translate_document(
     # Siapkan seluruh tugas batch lintas halaman terlebih dahulu (karena prev_tail dari teks sumber asli sudah tersedia)
     jobs: List[Tuple[int, int, List[TextBlockItem], str]] = []
     prev_tail = ""
-    chunk_size = 28 if prov == "openrouter" else 18
+    chunk_size = 14 if prov == "openrouter" else 16
 
     for p_idx, page_data in enumerate(analysis.pages, start=1):
         if cancel_check and cancel_check():
